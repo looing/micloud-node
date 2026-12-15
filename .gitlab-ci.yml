@@ -1,14 +1,81 @@
-# You can override the included template(s) by including variable overrides
-# SAST customization: https://docs.gitlab.com/user/application_security/sast/#available-cicd-variables
-# Secret Detection customization: https://docs.gitlab.com/user/application_security/secret_detection/pipeline/configure/
-# Dependency Scanning customization: https://docs.gitlab.com/user/application_security/dependency_scanning/dependency_scanning_sbom/#customizing-analyzer-behavior
-# Container Scanning customization: https://docs.gitlab.com/user/application_security/container_scanning/#customizing-analyzer-behavior
-# Note that environment variables can be set in several places
-# See https://docs.gitlab.com/ci/variables/#cicd-variable-precedence
+# Xboard-Node GitLab CI
+# - test:            go test -race ./internal/...
+# - build:           cross-compile linux amd64/arm64 binaries (xboard-node + xbctl)
+# - release:         on v* tags, create a GitLab Release with the binaries attached
+# - secret-detection: GitLab built-in template (kept from project bootstrap)
+
 stages:
-- test
-- secret-detection
+  - test
+  - build
+  - release
+  - secret-detection
+
+include:
+  - template: Security/Secret-Detection.gitlab-ci.yml
+
+variables:
+  # Keep Go caches inside the project dir so GitLab can cache them between jobs.
+  GOPATH: "$CI_PROJECT_DIR/.go"
+  GOCACHE: "$CI_PROJECT_DIR/.go/cache"
+  GOMODCACHE: "$CI_PROJECT_DIR/.go/pkg/mod"
+
+cache:
+  key:
+    files:
+      - go.sum
+  paths:
+    - .go/pkg/mod/
+    - .go/cache/
+
+test:
+  stage: test
+  image: golang:1.26
+  interruptible: true
+  script:
+    - make test
+
+build:
+  stage: build
+  image: golang:1.26
+  interruptible: true
+  script:
+    - make build-linux
+    - make build-linux-arm64
+  artifacts:
+    name: "xboard-node-$CI_COMMIT_SHORT_SHA"
+    # Release assets link to these artifacts, so keep them around.
+    expire_in: never
+    paths:
+      - xboard-node-linux-amd64
+      - xboard-node-linux-arm64
+      - xbctl-linux-amd64
+      - xbctl-linux-arm64
+
+release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  cache: []
+  needs:
+    - job: build
+      artifacts: true
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v/'
+  script:
+    - echo "Creating GitLab Release for $CI_COMMIT_TAG"
+  release:
+    tag_name: "$CI_COMMIT_TAG"
+    name: "Xboard-Node $CI_COMMIT_TAG"
+    description: "Automated release for $CI_COMMIT_TAG"
+    assets:
+      links:
+        - name: "xboard-node-linux-amd64"
+          url: "$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_TAG/raw/xboard-node-linux-amd64?job=build"
+        - name: "xboard-node-linux-arm64"
+          url: "$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_TAG/raw/xboard-node-linux-arm64?job=build"
+        - name: "xbctl-linux-amd64"
+          url: "$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_TAG/raw/xbctl-linux-amd64?job=build"
+        - name: "xbctl-linux-arm64"
+          url: "$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_TAG/raw/xbctl-linux-arm64?job=build"
+
 secret_detection:
   stage: secret-detection
-include:
-- template: Security/Secret-Detection.gitlab-ci.yml
