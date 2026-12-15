@@ -1,0 +1,67 @@
+# Xboard-Node 完整样例：单节点 + WARP 出站 + 路由
+#
+# 可直接加载：  xboard-node -c config.example.warp.yml
+# 正式使用前请替换：
+#   - panel.url / panel.token / panel.node_id
+#   - kernel.custom_outbound[0].settings.private_key（当前为占位值）
+#
+# 该文件同时被 internal/kernel/{singbox,xray} 的样例测试加载，
+# 修改结构时请同步跑 `go test ./internal/kernel/...`。
+
+panel:
+  url: "https://panel.example.com"
+  token: "replace-with-node-api-key"
+  node_id: 1
+
+log:
+  level: "info"          # debug / info / warn / error
+  output: "stdout"       # 或文件路径，如 /var/log/xboard-node.log
+
+# 单节点模式：顶层 kernel 段直接对该节点生效。
+# 同一份 custom_outbound / custom_route 写法在 singbox 与 xray 内核下均可使用。
+kernel:
+  type: "singbox"        # singbox（默认）或 xray
+  log_level: "warn"
+  # config_dir: "/etc/xboard-node"    # 默认取配置文件所在目录
+  # geo_data_dir: "/etc/xboard-node"  # 默认同 config_dir
+
+  # ── 出口：统一写法（带 settings 对象），生成时自动翻译为对应内核格式 ──
+  custom_outbound:
+    - tag: "warp"
+      protocol: "wireguard"
+      settings:
+        # 样例占位私钥（base64 形态，非真实密钥），请替换为你的 WireGuard/WARP 私钥
+        private_key: "U0FNUExFLVdBUlAtUFJJVkFURS1LRVktUkVQTEFDRS0wMDA="
+        # Cloudflare WARP 官方 peer 公钥（公开信息）
+        peer_public_key: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+        server: "engage.cloudflareclient.com"
+        server_port: 2408
+        local_address:
+          - "172.16.0.2/32"
+          - "2606:4700:110:876b:ef7f:df81:604c:3429/128"
+        allowed_ips: ["0.0.0.0/0"]
+        mtu: 1420
+        persistent_keepalive_interval: 30
+        # reserved: [237, 249, 22]   # wgcf 注册的 WARP 客户端需要时启用
+    - tag: "via-warp"
+      protocol: "direct"
+      settings:
+        bind_interface: "warp"
+
+  # ── 路由：统一写法（match + action），两个内核通用 ──
+  custom_route:
+    - name: "cloudflare-via-warp"
+      match:
+        domain_suffixes: ["cloudflare.com"]
+      action:
+        type: "route"
+        target: "warp"
+
+# ── 可选配置 ──
+# health_port: 65530
+# node:
+#   push_interval: 0     # 流量上报间隔（秒），0 为面板默认
+#   pull_interval: 0     # 配置拉取间隔
+# runtime:
+#   gomemlimit: "30MiB"
+#   gogc: 50
