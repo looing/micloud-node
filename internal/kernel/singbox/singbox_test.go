@@ -163,6 +163,76 @@ func TestConnTrackerCheckDeviceGateMergesFreshGlobalDevices(t *testing.T) {
 	}
 }
 
+func TestConnTrackerCheckDeviceGateLocalOnlyRanking(t *testing.T) {
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	us := tracker.users[1]
+	us.addConn("1.1.1.1")
+
+	// No fresh global state (stale) → local-only decision. Existing IP is
+	// always allowed; a new IP is admitted only if it sorts among the
+	// smallest `limit` entries.
+	if tracker.checkDeviceGate(us, 1, "1.1.1.1", 1) {
+		t.Fatal("existing local IP should be allowed")
+	}
+	if tracker.checkDeviceGate(us, 1, "0.0.0.0", 1) {
+		t.Fatal("lexicographically smaller new IP should win the only slot")
+	}
+	if !tracker.checkDeviceGate(us, 1, "2.2.2.2", 1) {
+		t.Fatal("lexicographically larger new IP should be rejected")
+	}
+	if tracker.checkDeviceGate(us, 1, "2.2.2.2", 2) {
+		t.Fatal("second slot should admit the new IP")
+	}
+}
+
+func TestConnTrackerCheckDeviceGateDedupsLocalAndGlobal(t *testing.T) {
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	us := tracker.users[1]
+	us.addConn("2.2.2.2")
+	us.addConn("4.4.4.4")
+	tracker.UpdateGlobalDevices(map[int][]string{1: {"1.1.1.1", "4.4.4.4"}})
+
+	// Union is {1.1.1.1, 2.2.2.2, 4.4.4.4}; 4.4.4.4 appears in both sets and
+	// must be counted once. Candidate 4.4.4.5 ranks after all three union
+	// members, so limit=3 rejects and limit=4 admits.
+	if !tracker.checkDeviceGate(us, 1, "4.4.4.5", 3) {
+		t.Fatal("candidate ranked fourth should be rejected with limit=3")
+	}
+	if tracker.checkDeviceGate(us, 1, "4.4.4.5", 4) {
+		t.Fatal("candidate ranked fourth should be admitted with limit=4")
+	}
+
+	// Candidate 1.5.1.1 ranks between union members 1.1.1.1 and 2.2.2.2.
+	if tracker.checkDeviceGate(us, 1, "1.5.1.1", 2) {
+		t.Fatal("candidate ranked second should be admitted with limit=2")
+	}
+	if !tracker.checkDeviceGate(us, 1, "1.5.1.1", 1) {
+		t.Fatal("candidate ranked second should be rejected with limit=1")
+	}
+}
+
+func TestConnTrackerCheckDeviceGateConcurrentGlobalUpdates(t *testing.T) {
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	us := tracker.users[1]
+	us.addConn("1.1.1.1")
+
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 200; i++ {
+			tracker.UpdateGlobalDevices(map[int][]string{1: {"2.2.2.2"}})
+		}
+		close(done)
+	}()
+	for i := 0; i < 200; i++ {
+		tracker.checkDeviceGate(us, 1, "1.1.1.1", 2)
+		tracker.checkDeviceGate(us, 1, "3.3.3.3", 2)
+	}
+	<-done
+}
+
 func TestSingBoxCloseConnectionIsNoOp(t *testing.T) {
 	s := New(config.KernelConfig{Type: "sing-box"})
 	if err := s.CloseConnection(context.Background(), "any-id"); err != nil {

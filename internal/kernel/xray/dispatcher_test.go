@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -11,8 +12,14 @@ import (
 
 func newTestDispatcher() *LimitDispatcher {
 	return &LimitDispatcher{
-		limitedIPs: make(map[string]map[string]int),
+		limitedIPs: make(map[string]map[string]*atomic.Int64),
 	}
+}
+
+func refCounter(n int64) *atomic.Int64 {
+	c := new(atomic.Int64)
+	c.Store(n)
+	return c
 }
 
 type nopReader struct{}
@@ -140,7 +147,7 @@ func TestLimitDispatcher_ResetConns(t *testing.T) {
 	ld := newTestDispatcher()
 
 	ld.mu.Lock()
-	ld.limitedIPs["user@1"] = map[string]int{"1.1.1.1": 1}
+	ld.limitedIPs["user@1"] = map[string]*atomic.Int64{"1.1.1.1": refCounter(1)}
 	ld.mu.Unlock()
 	ld.connCount.Store(3)
 
@@ -184,7 +191,6 @@ func TestLimitDispatcher_UnlimitedUserFastPath(t *testing.T) {
 		t.Error("should have tracked some IPs")
 	}
 }
-
 
 func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
 	ld := newTestDispatcher()
@@ -231,5 +237,90 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 	}
 	if ld.checkDeviceLimit(email, "2.2.2.2", true) {
 		t.Fatal("device slot should be released after writer close")
+	}
+}
+
+func TestLimitDispatcher_LimitedIPRefcountLifecycle(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(1)
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 2}, nil)
+
+	// Two connections from the same IP share one device slot.
+	if ld.checkDeviceLimit(email, "1.1.1.1", true) {
+		t.Fatal("first connection should be allowed")
+	}
+	if ld.checkDeviceLimit(email, "1.1.1.1", true) {
+		t.Fatal("second connection from same IP should be allowed")
+	}
+	alive, _ := ld.GetConnectionState()
+	if !alive[1]["1.1.1.1"] {
+		t.Fatalf("aliveIPs = %v, want 1.1.1.1", alive)
+	}
+
+	// Closing one connection must keep the device slot alive.
+	ld.delConn(email, "1.1.1.1")
+	alive, _ = ld.GetConnectionState()
+	if !alive[1]["1.1.1.1"] {
+		t.Fatal("IP should remain alive while another connection is open")
+	}
+
+	// Closing the last connection releases the slot; a new IP can connect.
+	ld.delConn(email, "1.1.1.1")
+	alive, _ = ld.GetConnectionState()
+	if len(alive[1]) != 0 {
+		t.Fatalf("aliveIPs after all closed = %v, want empty", alive)
+	}
+	if ld.checkDeviceLimit(email, "2.2.2.2", true) {
+		t.Fatal("device slot should be released after last close")
+	}
+
+	// Non-TCP connections from a new IP must not consume a device slot.
+	if ld.checkDeviceLimit(email, "3.3.3.3", false) {
+		t.Fatal("non-TCP connection should not be rejected")
+	}
+	alive, _ = ld.GetConnectionState()
+	if alive[1]["3.3.3.3"] {
+		t.Fatal("non-TCP source IP must not be tracked as a device")
+	}
+}
+
+func TestLimitDispatcher_ConcurrentLimitedConnections(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(1)
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 2}, nil)
+	if ld.checkDeviceLimit(email, "1.1.1.1", true) {
+		t.Fatal("baseline connection should be allowed")
+	}
+
+	const (
+		workers    = 8
+		iterations = 50
+	)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				if ld.checkDeviceLimit(email, "1.1.1.1", true) {
+					t.Errorf("existing IP should be allowed")
+					return
+				}
+				_, _ = ld.GetConnectionState()
+				ld.delConn(email, "1.1.1.1")
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Only the baseline reference must remain alive.
+	alive, _ := ld.GetConnectionState()
+	if !alive[1]["1.1.1.1"] {
+		t.Fatal("baseline IP should remain alive")
+	}
+	ld.delConn(email, "1.1.1.1")
+	alive, _ = ld.GetConnectionState()
+	if len(alive[1]) != 0 {
+		t.Fatalf("aliveIPs = %v, want empty after final close", alive)
 	}
 }

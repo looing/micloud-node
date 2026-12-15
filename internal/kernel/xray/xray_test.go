@@ -64,7 +64,7 @@ func TestXrayGetUserTrafficUsesBuiltInStatsAndDispatcherState(t *testing.T) {
 	email2 := userEmail(2)
 	ld.UpdateLimits(map[string]int{email1: 1, email2: 2}, nil, nil)
 	ld.mu.Lock()
-	ld.limitedIPs[email1] = map[string]int{"1.1.1.1": 1}
+	ld.limitedIPs[email1] = map[string]*atomic.Int64{"1.1.1.1": refCounter(1)}
 	ld.mu.Unlock()
 	ref := &atomic.Int64{}
 	ref.Store(1)

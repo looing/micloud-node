@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"net"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -292,84 +291,71 @@ func (t *ConnTracker) RoutedPacketConnection(
 
 // checkDeviceGate rejects connections exceeding device limit.
 // Strategy: merge local + global state when fresh; local-only when stale.
+//
+// The common paths avoid allocating or sorting IP sets: an IP that is
+// already connected locally is allowed immediately, and an over-limit
+// candidate is admitted only when it ranks among the lexicographically
+// smallest `limit` IPs of the merged set (same deterministic rule as before).
 func (t *ConnTracker) checkDeviceGate(us *userStats, userID int, sourceIP string, limit int) bool {
 	if us == nil || limit <= 0 {
 		return false
 	}
 
 	us.mu.RLock()
-	localIPs := make(map[string]bool, len(us.ips))
-	for ip := range us.ips {
-		localIPs[ip] = true
-	}
-	localCount := len(us.ips)
-	us.mu.RUnlock()
-
-	// Already known locally
-	if localIPs[sourceIP] {
+	// Already known locally — this connection does not add a new device.
+	if us.ips[sourceIP] > 0 {
+		us.mu.RUnlock()
 		return false
 	}
 
-	// Check global state freshness
+	// Snapshot global state freshness. globalDevices maps are replaced, never
+	// mutated in place, so the pointer stays a consistent read-only snapshot.
 	t.globalMu.RLock()
 	globalStale := time.Since(t.globalLastUpdate) > 60*time.Second
 	globalIPs := t.globalDevices[userID]
 	t.globalMu.RUnlock()
 
-	// Stale or missing global state → local-only check
-	if globalStale || globalIPs == nil {
-		if localCount < limit {
-			return false
+	globalFresh := !globalStale && globalIPs != nil
+	if globalFresh && globalIPs[sourceIP] {
+		// Known globally (from other node).
+		us.mu.RUnlock()
+		return false
+	}
+
+	// Count merged IPs that sort before sourceIP: sourceIP is admitted iff
+	// it ranks among the first `limit` entries (rank < limit). This is
+	// equivalent to sorting local(+global)+source and checking the first
+	// `limit` entries, without building maps/slices or calling sort.Strings.
+	localCount := len(us.ips)
+	rank := 0
+	localOnly := 0
+	for ip := range us.ips {
+		if ip < sourceIP {
+			rank++
 		}
-		ipList := make([]string, 0, localCount+1)
-		for ip := range localIPs {
-			ipList = append(ipList, ip)
+		if globalFresh && !globalIPs[ip] {
+			localOnly++
 		}
-		ipList = append(ipList, sourceIP)
-		sort.Strings(ipList)
-		for i := 0; i < limit && i < len(ipList); i++ {
-			if ipList[i] == sourceIP {
-				return false
+	}
+	if globalFresh {
+		for ip := range globalIPs {
+			if ip < sourceIP && us.ips[ip] == 0 {
+				rank++
 			}
 		}
+	}
+	us.mu.RUnlock()
+
+	if rank < limit {
+		return false
+	}
+	if !globalFresh {
 		nlog.Core().Debug("device limit: local over limit, rejecting",
 			"userID", userID, "ip", sourceIP, "localIPs", localCount, "limit", limit)
-		return true
+	} else {
+		nlog.Core().Debug("device limit: total over limit, rejecting",
+			"userID", userID, "ip", sourceIP, "totalIPs", len(globalIPs)+localOnly, "limit", limit)
 	}
-
-	// Known globally (from other node)
-	if globalIPs[sourceIP] {
-		return false
-	}
-
-	// Merge local + global
-	allIPs := make(map[string]bool)
-	for ip := range localIPs {
-		allIPs[ip] = true
-	}
-	for ip := range globalIPs {
-		allIPs[ip] = true
-	}
-
-	if len(allIPs) < limit {
-		return false
-	}
-
-	// Over limit → lexicographic selection
-	ipList := make([]string, 0, len(allIPs)+1)
-	for ip := range allIPs {
-		ipList = append(ipList, ip)
-	}
-	ipList = append(ipList, sourceIP)
-	sort.Strings(ipList)
-
-	for i := 0; i < limit && i < len(ipList); i++ {
-		if ipList[i] == sourceIP {
-			return false
-		}
-	}
-	nlog.Core().Debug("device limit: total over limit, rejecting",
-		"userID", userID, "ip", sourceIP, "totalIPs", len(allIPs), "limit", limit)
 	return true
 }
 

@@ -51,7 +51,7 @@ func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{
 	ld := &LimitDispatcher{
 		inner:      orig,
 		innerDisp:  inner,
-		limitedIPs: make(map[string]map[string]int),
+		limitedIPs: make(map[string]map[string]*atomic.Int64),
 	}
 	globalLimitDispatcher.Store(ld)
 	nlog.Core().Debug("xray: limit dispatcher installed")
@@ -70,11 +70,12 @@ type LimitDispatcher struct {
 	innerDisp routing.Dispatcher // same object, typed as Dispatcher
 
 	// limitedUsers: users with device limit > 0, protected by mu.
-	// Needs deterministic IP ordering for kick decisions.
+	// Needs deterministic IP ordering for kick decisions. Values are atomic
+	// refcounts so existing-connection bumps skip the global write lock.
 	mu           sync.RWMutex
-	limitedIPs   map[string]map[string]int // email → sourceIP → refcount
-	deviceLimits map[string]int            // email → max devices
-	emailToUID   map[string]int            // email → panel user ID
+	limitedIPs   map[string]map[string]*atomic.Int64 // email → sourceIP → atomic refcount
+	deviceLimits map[string]int                      // email → max devices
+	emailToUID   map[string]int                      // email → panel user ID
 
 	// unlimitedIPs: users without device limit — sync.Map for lock-free access.
 	// Each entry is *ipCounter{ips sync.Map}.
@@ -202,7 +203,7 @@ func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, 
 
 func (d *LimitDispatcher) ResetConns() {
 	d.mu.Lock()
-	d.limitedIPs = make(map[string]map[string]int)
+	d.limitedIPs = make(map[string]map[string]*atomic.Int64)
 	d.mu.Unlock()
 
 	// Clear unlimited IPs
@@ -219,25 +220,27 @@ func (d *LimitDispatcher) ResetConns() {
 func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool, connCount int) {
 	d.mu.RLock()
 	emailToUID := d.emailToUID
-	limitedIPs := d.limitedIPs
-	d.mu.RUnlock()
-
 	aliveIPs = make(map[int]map[string]bool)
 
-	// Collect IPs from limited users (under RLock snapshot).
-	for email, ipsMap := range limitedIPs {
+	// Collect IPs from limited users while holding the read lock: the
+	// limitedIPs map is only mutated under the write lock, and the atomic
+	// refcounts filter out entries whose last connection just closed.
+	for email, ipsMap := range d.limitedIPs {
 		uid := emailToUID[email]
 		if uid == 0 {
 			continue
 		}
 		ipSet := make(map[string]bool, len(ipsMap))
-		for ip := range ipsMap {
-			ipSet[ip] = true
+		for ip, counter := range ipsMap {
+			if counter.Load() > 0 {
+				ipSet[ip] = true
+			}
 		}
 		if len(ipSet) > 0 {
 			aliveIPs[uid] = ipSet
 		}
 	}
+	d.mu.RUnlock()
 
 	// Collect IPs from unlimited users (lock-free).
 	d.unlimitedIPs.Range(func(key, value interface{}) bool {
@@ -268,73 +271,67 @@ func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool
 
 // checkDeviceLimit enforces per-user device limits.
 // Fast path: unlimited users use lock-free sync.Map.
-// Slow path: limited users use RWMutex with deterministic IP ordering.
+// Slow path: limited users reuse atomic per-IP refcounts for existing IPs
+// and only take the write lock for new IPs / lexicographic selection.
 func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) bool {
 	d.mu.RLock()
 	limit, hasLimit := d.deviceLimits[email]
-	d.mu.RUnlock()
 
 	// Fast path: no device limit — use lock-free sync.Map.
 	if !hasLimit || limit <= 0 {
+		d.mu.RUnlock()
 		if isTCP {
-			v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
+			v, ok := d.unlimitedIPs.Load(email)
+			if !ok {
+				v, _ = d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
+			}
 			ic := v.(*ipCounter)
 
-			// Increment IP refcount atomically.
-			rv, _ := ic.ips.LoadOrStore(sourceIP, &atomic.Int64{})
+			// Increment IP refcount atomically, only allocating when missing.
+			rv, ok := ic.ips.Load(sourceIP)
+			if !ok {
+				rv, _ = ic.ips.LoadOrStore(sourceIP, new(atomic.Int64))
+			}
 			rv.(*atomic.Int64).Add(1)
 		}
 		return false
 	}
 
-	// Slow path: user has device limit — need deterministic ordering.
-	d.mu.RLock()
-	ips := d.limitedIPs[email]
-	if ips != nil && ips[sourceIP] > 0 {
-		d.mu.RUnlock()
-		if isTCP {
-			d.mu.Lock()
-			d.limitedIPs[email][sourceIP]++
-			d.mu.Unlock()
-		}
-		return false
-	}
-
-	if ips != nil && len(ips) < limit {
-		d.mu.RUnlock()
-		if isTCP {
-			d.mu.Lock()
-			if d.limitedIPs[email] == nil {
-				d.limitedIPs[email] = make(map[string]int)
+	// Limited user with an already-known IP: bump the atomic refcount under
+	// the read lock only, avoiding the global write lock on the hot path.
+	if ips := d.limitedIPs[email]; ips != nil {
+		if counter, ok := ips[sourceIP]; ok {
+			d.mu.RUnlock()
+			if isTCP {
+				counter.Add(1)
 			}
-			d.limitedIPs[email][sourceIP]++
-			d.mu.Unlock()
+			return false
 		}
-		return false
 	}
 	d.mu.RUnlock()
 
-	// Over limit — need write lock for deterministic check.
+	// New IP or over limit — need write lock for deterministic checks.
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	// Re-check under write lock.
-	ips = d.limitedIPs[email]
+	ips := d.limitedIPs[email]
 	if ips == nil {
-		ips = make(map[string]int)
+		ips = make(map[string]*atomic.Int64)
 		d.limitedIPs[email] = ips
 	}
 
-	if ips[sourceIP] > 0 {
+	if counter, ok := ips[sourceIP]; ok {
 		if isTCP {
-			ips[sourceIP]++
+			counter.Add(1)
 		}
 		return false
 	}
 
 	if len(ips) < limit {
 		if isTCP {
-			ips[sourceIP]++
+			counter := new(atomic.Int64)
+			counter.Add(1)
+			ips[sourceIP] = counter
 		}
 		return false
 	}
@@ -350,7 +347,9 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 	for i := 0; i < limit && i < len(ipList); i++ {
 		if ipList[i] == sourceIP {
 			if isTCP {
-				ips[sourceIP]++
+				counter := new(atomic.Int64)
+				counter.Add(1)
+				ips[sourceIP] = counter
 			}
 			return false
 		}
@@ -372,18 +371,28 @@ func (d *LimitDispatcher) delConn(email, sourceIP string) {
 		return
 	}
 
-	// Limited user — use write lock.
+	// Limited user: decrement atomically; only prune the key (and take the
+	// write lock) when the last reference goes away.
+	d.mu.RLock()
+	var counter *atomic.Int64
+	if ips := d.limitedIPs[email]; ips != nil {
+		counter = ips[sourceIP]
+	}
+	d.mu.RUnlock()
+	if counter == nil || counter.Add(-1) > 0 {
+		return
+	}
+
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if ips, ok := d.limitedIPs[email]; ok {
-		ips[sourceIP]--
-		if ips[sourceIP] <= 0 {
+	if ips := d.limitedIPs[email]; ips != nil {
+		if c := ips[sourceIP]; c != nil && c.Load() <= 0 {
 			delete(ips, sourceIP)
-		}
-		if len(ips) == 0 {
-			delete(d.limitedIPs, email)
+			if len(ips) == 0 {
+				delete(d.limitedIPs, email)
+			}
 		}
 	}
+	d.mu.Unlock()
 }
 
 type closeTrackingWriter struct {
