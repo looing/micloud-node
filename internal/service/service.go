@@ -1172,7 +1172,7 @@ func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model
 
 // singboxBuildTagsHint lists the build tags required for the WireGuard
 // endpoint on the sing-box kernel; kept in one place so error messages and
-// Makefile/Dockerfile stay in sync manually.
+// Makefile stay in sync manually.
 const singboxBuildTagsHint = "with_quic with_utls with_wireguard with_gvisor with_clash_api"
 
 // validateKernelBuildFeatures rejects configurations that reference kernel

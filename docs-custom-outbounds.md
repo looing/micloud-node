@@ -77,7 +77,7 @@ kernel is sing-box, with a warning in the log.
 
 WireGuard on the sing-box kernel requires both the `with_wireguard` build tag
 (endpoint registration) and the `with_gvisor` build tag (gVisor userspace
-network stack). `make build-linux` and the Dockerfile already pass them; a
+network stack). `make build-linux` already passes them; a
 binary built with a bare `go build` rejects WireGuard endpoints at startup with
 "WireGuard is not included in this build" or "gVisor is not included in this
 build". Node startup now pre-checks this and fails early with rebuild
