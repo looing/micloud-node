@@ -520,8 +520,113 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 }
 
 // reloadInboundsLocked hot-swaps inbound users using UpdatableInbound.
+// It prefers updating the existing inbound directly from typed user options
+// (no config rebuild or JSON round-trip) and falls back to rebuilding from
+// the full config for protocols without an incremental updater or on error.
 // Must be called with s.mu held.
 func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
+	if s.applyInboundUsersLocked(users) {
+		if s.connTracker != nil {
+			s.connTracker.SetUserMap(buildUserMap(users))
+		}
+		nlog.Core().Debug("sing-box users hot-swapped", "users", len(users))
+		return nil
+	}
+	return s.rebuildInboundsLocked(users)
+}
+
+// applyInboundUsersLocked updates the running inbound's users in place using
+// sing-box's UpdatableInbound APIs. It returns false when the protocol has
+// no direct updater or the update fails, so the caller can fall back to a
+// full config rebuild. Must be called with s.mu held.
+func (s *SingBox) applyInboundUsersLocked(users []model.UserSpec) bool {
+	nc := s.nodeConfig
+	if nc == nil {
+		return false
+	}
+	im := service.FromContext[adapter.InboundManager](s.ctx)
+	if im == nil {
+		return false
+	}
+	existing, ok := im.Get(nc.Protocol + "-in")
+	if !ok {
+		return false
+	}
+
+	var err error
+	switch nc.Protocol {
+	case "vmess":
+		v, ok := existing.(adapter.UpdatableInbound[option.VMessUser])
+		if !ok {
+			return false
+		}
+		err = v.UpdateUsers(vmessUsers(users))
+	case "vless":
+		v, ok := existing.(adapter.UpdatableInbound[option.VLESSUser])
+		if !ok {
+			return false
+		}
+		err = v.UpdateUsers(vlessUsers(users, nc.Flow))
+	case "trojan":
+		v, ok := existing.(adapter.UpdatableInbound[option.TrojanUser])
+		if !ok {
+			return false
+		}
+		err = v.UpdateUsers(trojanUsers(users))
+	case "hysteria":
+		if nc.Version != 2 {
+			return false
+		}
+		v, ok := existing.(adapter.UpdatableInbound[option.Hysteria2User])
+		if !ok {
+			return false
+		}
+		err = v.UpdateUsers(hysteria2Users(users))
+	case "tuic":
+		v, ok := existing.(adapter.UpdatableInbound[option.TUICUser])
+		if !ok {
+			return false
+		}
+		err = v.UpdateUsers(tuicUsers(users))
+	case "anytls":
+		v, ok := existing.(adapter.UpdatableInbound[option.AnyTLSUser])
+		if !ok {
+			return false
+		}
+		err = v.UpdateUsers(anyTLSUsers(users))
+	case "shadowsocks":
+		v, ok := existing.(adapter.UpdatableShadowsocksInbound)
+		if !ok {
+			return false
+		}
+		err = v.UpdateUsersByOptions(shadowsocksUsers(nc.Cipher, users))
+	case "naive":
+		v, ok := existing.(adapter.UpdatableInbound[auth.User])
+		if !ok {
+			return false
+		}
+		err = v.UpdateUsers(naiveUsers(users))
+	case "socks", "http":
+		v, ok := existing.(adapter.UpdatableInbound[auth.User])
+		if !ok {
+			return false
+		}
+		err = v.UpdateUsers(uuidAuthUsers(users))
+	default:
+		return false
+	}
+	if err != nil {
+		nlog.Core().Warn("incremental user update failed, rebuilding inbound",
+			"protocol", nc.Protocol, "error", err)
+		return false
+	}
+	return true
+}
+
+// rebuildInboundsLocked is the fallback hot-swap path: it rebuilds the full
+// config and re-parses sing-box options to obtain the new user lists.
+// Must be called with s.mu held.
+func (s *SingBox) rebuildInboundsLocked(users []model.UserSpec) error {
 	cfgMap := buildConfig(s.cfg, s.nodeConfig, users, s.tls)
 	data, err := json.Marshal(cfgMap)
 	if err != nil {

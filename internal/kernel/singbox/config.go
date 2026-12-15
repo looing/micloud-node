@@ -627,6 +627,17 @@ var ss2022Methods = map[string]ss2022Config{
 	"2022-blake3-chacha20-poly1305": {"2022-blake3-chacha20-poly1305", 32},
 }
 
+// encodeSS2022Password zero-fills dst, copies uuid into it and returns the
+// base64 PSK sing-box expects for 2022 shadowsocks users. dst is reused
+// across users by callers to avoid per-user allocations.
+func encodeSS2022Password(dst []byte, uuid string) string {
+	for i := range dst {
+		dst[i] = 0
+	}
+	copy(dst, uuid)
+	return base64.StdEncoding.EncodeToString(dst)
+}
+
 func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 	base["type"] = "shadowsocks"
 	base["method"] = nc.Cipher
@@ -650,12 +661,7 @@ func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 		}
 
 		if isSS2022 {
-			// Reuse buffer and clear it to maintain SS2022 key integrity
-			for j := range rawBuf {
-				rawBuf[j] = 0
-			}
-			copy(rawBuf, u.UUID)
-			user["password"] = base64.StdEncoding.EncodeToString(rawBuf)
+			user["password"] = encodeSS2022Password(rawBuf, u.UUID)
 		}
 		userList[i] = user
 	}
