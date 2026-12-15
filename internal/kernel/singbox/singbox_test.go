@@ -5,11 +5,13 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing/common/buf"
 	singM "github.com/sagernet/sing/common/metadata"
 	"golang.org/x/time/rate"
 )
@@ -36,8 +38,6 @@ func TestSingBoxCapabilities(t *testing.T) {
 	}
 }
 
-
-
 type testConn struct {
 	closed bool
 	reads  [][]byte
@@ -60,11 +60,11 @@ func (c *testConn) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func (c *testConn) Close() error { c.closed = true; return nil }
-func (c *testConn) LocalAddr() net.Addr { return &net.TCPAddr{} }
-func (c *testConn) RemoteAddr() net.Addr { return &net.TCPAddr{} }
-func (c *testConn) SetDeadline(time.Time) error { return nil }
-func (c *testConn) SetReadDeadline(time.Time) error { return nil }
+func (c *testConn) Close() error                     { c.closed = true; return nil }
+func (c *testConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *testConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *testConn) SetDeadline(time.Time) error      { return nil }
+func (c *testConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *testConn) SetWriteDeadline(time.Time) error { return nil }
 
 func testInboundContext(uuid, ip string) adapter.InboundContext {
@@ -163,20 +163,422 @@ func TestConnTrackerCheckDeviceGateMergesFreshGlobalDevices(t *testing.T) {
 	}
 }
 
-func TestConnTrackerCloseByIDClosesTrackedConnection(t *testing.T) {
+func TestSingBoxCloseConnectionIsNoOp(t *testing.T) {
+	s := New(config.KernelConfig{Type: "sing-box"})
+	if err := s.CloseConnection(context.Background(), "any-id"); err != nil {
+		t.Fatalf("CloseConnection() error = %v, want nil", err)
+	}
+}
+
+func TestConnTrackerConcurrentConnectCloseAccounting(t *testing.T) {
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"uuid-1": 1, "uuid-2": 2})
+
+	const (
+		workers    = 16
+		iterations = 25
+	)
+	entries := []struct {
+		uuid string
+		ip   string
+	}{
+		{"uuid-1", "1.1.1.1"},
+		{"uuid-1", "1.1.1.2"},
+		{"uuid-2", "2.2.2.2"},
+		{"uuid-2", "2.2.2.3"},
+	}
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				e := entries[(w+i)%len(entries)]
+				base := &testConn{reads: [][]byte{[]byte("hello")}}
+				conn := tracker.RoutedConnection(context.Background(), base, testInboundContext(e.uuid, e.ip), nil, nil)
+				b := make([]byte, 8)
+				if n, err := conn.Read(b); err != nil || n != 5 {
+					t.Errorf("Read() = (%d, %v), want (5, nil)", n, err)
+				}
+				if _, err := conn.Write([]byte("hi")); err != nil {
+					t.Errorf("Write() error = %v", err)
+				}
+				if err := conn.Close(); err != nil {
+					t.Errorf("Close() error = %v", err)
+				}
+				// Closing twice must be idempotent and not double-decrement stats.
+				if err := conn.Close(); err != nil {
+					t.Errorf("second Close() error = %v", err)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	traffic, aliveIPs, connCount := tracker.GetUserTraffic()
+	if connCount != 0 {
+		t.Fatalf("connCount = %d, want 0", connCount)
+	}
+	if len(aliveIPs) != 0 {
+		t.Fatalf("aliveIPs = %v, want empty", aliveIPs)
+	}
+	// Every (uuid, ip) entry is used workers*iterations/4 times; each user
+	// owns two entries, so each user sees half of all connections.
+	const perUserConns = workers * iterations / 2
+	wantTraffic := [2]int64{perUserConns * 5, perUserConns * 2}
+	for _, uid := range []int{1, 2} {
+		if got := traffic[uid]; got != wantTraffic {
+			t.Fatalf("traffic[%d] = %v, want %v", uid, got, wantTraffic)
+		}
+	}
+}
+
+func TestConnTrackerRateLimitReusesTimerAndThrottles(t *testing.T) {
+	const (
+		rateBytesPerSec = 400 // 40-byte chunk after the burst waits ~100ms
+		burstBytes      = 40
+		chunkBytes      = 40
+	)
+
+	newLimited := func(t *testing.T) (*trackedConn, *testConn) {
+		t.Helper()
+		tracker := NewConnTracker(0)
+		tracker.SetUserMap(map[string]int{"uuid-1": 1})
+		lim := rate.NewLimiter(rate.Limit(rateBytesPerSec), burstBytes)
+		tracker.SetSpeedLimitFunc(func(uuid string) *rate.Limiter {
+			if uuid == "uuid-1" {
+				return lim
+			}
+			return nil
+		})
+		base := &testConn{reads: [][]byte{make([]byte, chunkBytes), make([]byte, chunkBytes), make([]byte, chunkBytes)}}
+		wrapped := tracker.RoutedConnection(context.Background(), base, testInboundContext("uuid-1", "1.1.1.1"), nil, nil).(*trackedConn)
+		return wrapped, base
+	}
+
+	// Write path: first chunk consumes the full burst immediately; the next
+	// two chunks each wait ~100ms and reuse the same timer.
+	writeConn, writeBase := newLimited(t)
+	start := time.Now()
+	if n, err := writeConn.Write(make([]byte, chunkBytes)); err != nil || n != chunkBytes {
+		t.Fatalf("first Write() = (%d, %v), want (%d, nil)", n, err, chunkBytes)
+	}
+	if elapsed := time.Since(start); elapsed > 60*time.Millisecond {
+		t.Fatalf("first Write() took %v, want immediate", elapsed)
+	}
+	start = time.Now()
+	if n, err := writeConn.Write(make([]byte, chunkBytes)); err != nil || n != chunkBytes {
+		t.Fatalf("second Write() = (%d, %v), want (%d, nil)", n, err, chunkBytes)
+	}
+	if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
+		t.Fatalf("second Write() took %v, want >= ~100ms throttle", elapsed)
+	}
+	writeTimer := writeConn.writeWait.timer
+	if writeTimer == nil {
+		t.Fatal("expected throttled Write to create a reusable timer")
+	}
+	start = time.Now()
+	if n, err := writeConn.Write(make([]byte, chunkBytes)); err != nil || n != chunkBytes {
+		t.Fatalf("third Write() = (%d, %v), want (%d, nil)", n, err, chunkBytes)
+	}
+	if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
+		t.Fatalf("third Write() took %v, want >= ~100ms throttle", elapsed)
+	}
+	if writeConn.writeWait.timer != writeTimer {
+		t.Fatal("expected Write timer to be reused across throttled chunks")
+	}
+	if len(writeBase.writes) != 3 {
+		t.Fatalf("underlying Write calls = %d, want 3", len(writeBase.writes))
+	}
+
+	// Read path uses its own timer (Read and Write may run concurrently).
+	readConn, _ := newLimited(t)
+	rbuf := make([]byte, chunkBytes)
+	start = time.Now()
+	if n, err := readConn.Read(rbuf); err != nil || n != chunkBytes {
+		t.Fatalf("first Read() = (%d, %v), want (%d, nil)", n, err, chunkBytes)
+	}
+	if elapsed := time.Since(start); elapsed > 60*time.Millisecond {
+		t.Fatalf("first Read() took %v, want immediate", elapsed)
+	}
+	start = time.Now()
+	if n, err := readConn.Read(rbuf); err != nil || n != chunkBytes {
+		t.Fatalf("second Read() = (%d, %v), want (%d, nil)", n, err, chunkBytes)
+	}
+	if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
+		t.Fatalf("second Read() took %v, want >= ~100ms throttle", elapsed)
+	}
+	readTimer := readConn.readWait.timer
+	if readTimer == nil {
+		t.Fatal("expected throttled Read to create a reusable timer")
+	}
+	start = time.Now()
+	if n, err := readConn.Read(rbuf); err != nil || n != chunkBytes {
+		t.Fatalf("third Read() = (%d, %v), want (%d, nil)", n, err, chunkBytes)
+	}
+	if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
+		t.Fatalf("third Read() took %v, want >= ~100ms throttle", elapsed)
+	}
+	if readConn.readWait.timer != readTimer {
+		t.Fatal("expected Read timer to be reused across throttled chunks")
+	}
+	if readConn.writeWait.timer != nil {
+		t.Fatal("expected Read path not to allocate a Write timer")
+	}
+}
+
+func TestConnTrackerCountFuncRateLimitThrottlesAndHonorsCancel(t *testing.T) {
+	const (
+		rateBytesPerSec = 400
+		burstBytes      = 40
+	)
 	tracker := NewConnTracker(0)
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	lim := rate.NewLimiter(rate.Limit(rateBytesPerSec), burstBytes)
+	tracker.SetSpeedLimitFunc(func(uuid string) *rate.Limiter { return lim })
+
+	ctx, cancel := context.WithCancel(context.Background())
 	base := &testConn{}
-	wrapped := tracker.RoutedConnection(context.Background(), base, testInboundContext("uuid-1", "1.1.1.1"), nil, nil)
-	tracked, ok := wrapped.(*trackedConn)
-	if !ok {
-		t.Fatalf("wrapped type = %T, want *trackedConn", wrapped)
+	wrapped := tracker.RoutedConnection(ctx, base, testInboundContext("uuid-1", "1.1.1.1"), nil, nil).(*trackedConn)
+	_, counts := wrapped.UnwrapReader()
+	if len(counts) != 1 {
+		t.Fatalf("UnwrapReader() returned %d count funcs, want 1", len(counts))
 	}
-	if !tracker.CloseByID(tracked.connID) {
-		t.Fatal("CloseByID() = false, want true")
+	count := counts[0]
+
+	start := time.Now()
+	count(40) // fast path: consumes the full burst
+	if elapsed := time.Since(start); elapsed > 60*time.Millisecond {
+		t.Fatalf("first count() took %v, want immediate", elapsed)
 	}
-	if !base.closed {
-		t.Fatal("expected underlying connection to be closed")
+	start = time.Now()
+	count(40)
+	if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
+		t.Fatalf("second count() took %v, want >= ~100ms throttle", elapsed)
+	}
+
+	// A cancelled context must abort a pending wait immediately instead of
+	// blocking for the full refill interval.
+	cancel()
+	start = time.Now()
+	count(40)
+	if elapsed := time.Since(start); elapsed > 60*time.Millisecond {
+		t.Fatalf("count() with cancelled context took %v, want immediate abort", elapsed)
+	}
+
+	traffic, _, _ := tracker.GetUserTraffic()
+	if got := traffic[1][0]; got != 120 {
+		t.Fatalf("upload traffic = %d, want 120", got)
+	}
+}
+
+// testPacketConn is a minimal network.PacketConn for UDP wrapper tests.
+type testPacketConn struct {
+	payloads [][]byte
+	written  int
+	closed   bool
+}
+
+func (c *testPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, error) {
+	if len(c.payloads) == 0 {
+		return singM.Socksaddr{}, errors.New("eof")
+	}
+	payload := c.payloads[0]
+	c.payloads = c.payloads[1:]
+	if _, err := buffer.Write(payload); err != nil {
+		return singM.Socksaddr{}, err
+	}
+	return singM.ParseSocksaddrHostPort("1.1.1.1", 443), nil
+}
+
+func (c *testPacketConn) WritePacket(buffer *buf.Buffer, _ singM.Socksaddr) error {
+	c.written += buffer.Len()
+	return nil
+}
+
+func (c *testPacketConn) Close() error                     { c.closed = true; return nil }
+func (c *testPacketConn) LocalAddr() net.Addr              { return &net.UDPAddr{} }
+func (c *testPacketConn) SetDeadline(time.Time) error      { return nil }
+func (c *testPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *testPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestConnTrackerPacketConnRateLimitReusesTimer(t *testing.T) {
+	const (
+		rateBytesPerSec = 400
+		burstBytes      = 40
+		chunkBytes      = 40
+	)
+	newPacketTracker := func(t *testing.T, payloads [][]byte) (*trackedPacketConn, *testPacketConn) {
+		t.Helper()
+		tracker := NewConnTracker(0)
+		tracker.SetUserMap(map[string]int{"uuid-1": 1})
+		lim := rate.NewLimiter(rate.Limit(rateBytesPerSec), burstBytes)
+		tracker.SetSpeedLimitFunc(func(uuid string) *rate.Limiter { return lim })
+		base := &testPacketConn{payloads: payloads}
+		wrapped := tracker.RoutedPacketConnection(context.Background(), base, testInboundContext("uuid-1", "1.1.1.1"), nil, nil).(*trackedPacketConn)
+		return wrapped, base
+	}
+
+	payloads := [][]byte{make([]byte, chunkBytes), make([]byte, chunkBytes), make([]byte, chunkBytes)}
+	readConn, _ := newPacketTracker(t, payloads)
+	readOnce := func() time.Duration {
+		start := time.Now()
+		b := buf.New()
+		if _, err := readConn.ReadPacket(b); err != nil {
+			t.Fatalf("ReadPacket() error = %v", err)
+		}
+		b.Release()
+		return time.Since(start)
+	}
+	if elapsed := readOnce(); elapsed > 60*time.Millisecond {
+		t.Fatalf("first ReadPacket() took %v, want immediate", elapsed)
+	}
+	if elapsed := readOnce(); elapsed < 60*time.Millisecond {
+		t.Fatalf("second ReadPacket() took %v, want >= ~100ms throttle", elapsed)
+	}
+	readTimer := readConn.readWait.timer
+	if readTimer == nil {
+		t.Fatal("expected throttled ReadPacket to create a reusable timer")
+	}
+	if elapsed := readOnce(); elapsed < 60*time.Millisecond {
+		t.Fatalf("third ReadPacket() took %v, want >= ~100ms throttle", elapsed)
+	}
+	if readConn.readWait.timer != readTimer {
+		t.Fatal("expected ReadPacket timer to be reused across throttled packets")
+	}
+
+	dest := singM.ParseSocksaddrHostPort("1.1.1.1", 443)
+	writeConn, writeBase := newPacketTracker(t, nil)
+	writeOnce := func() time.Duration {
+		start := time.Now()
+		if err := writeConn.WritePacket(buf.As(make([]byte, chunkBytes)), dest); err != nil {
+			t.Fatalf("WritePacket() error = %v", err)
+		}
+		return time.Since(start)
+	}
+	if elapsed := writeOnce(); elapsed > 60*time.Millisecond {
+		t.Fatalf("first WritePacket() took %v, want immediate", elapsed)
+	}
+	if elapsed := writeOnce(); elapsed < 60*time.Millisecond {
+		t.Fatalf("second WritePacket() took %v, want >= ~100ms throttle", elapsed)
+	}
+	writeTimer := writeConn.writeWait.timer
+	if writeTimer == nil {
+		t.Fatal("expected throttled WritePacket to create a reusable timer")
+	}
+	if elapsed := writeOnce(); elapsed < 60*time.Millisecond {
+		t.Fatalf("third WritePacket() took %v, want >= ~100ms throttle", elapsed)
+	}
+	if writeConn.writeWait.timer != writeTimer {
+		t.Fatal("expected WritePacket timer to be reused across throttled packets")
+	}
+	if writeBase.written != 3*chunkBytes {
+		t.Fatalf("underlying written bytes = %d, want %d", writeBase.written, 3*chunkBytes)
+	}
+}
+
+func TestRateLimitedWrappersReuseTimerAndHonorCancel(t *testing.T) {
+	const (
+		rateBytesPerSec = 400
+		burstBytes      = 40
+		chunkBytes      = 40
+	)
+
+	w := &RateLimitedWriter{
+		writer:  &testConn{},
+		limiter: rate.NewLimiter(rate.Limit(rateBytesPerSec), burstBytes),
+		ctx:     context.Background(),
+	}
+	start := time.Now()
+	if n, err := w.Write(make([]byte, chunkBytes)); err != nil || n != chunkBytes {
+		t.Fatalf("first Write() = (%d, %v), want (%d, nil)", n, err, chunkBytes)
+	}
+	if elapsed := time.Since(start); elapsed > 60*time.Millisecond {
+		t.Fatalf("first Write() took %v, want immediate", elapsed)
+	}
+	start = time.Now()
+	if _, err := w.Write(make([]byte, chunkBytes)); err != nil {
+		t.Fatalf("second Write() error = %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
+		t.Fatalf("second Write() took %v, want >= ~100ms throttle", elapsed)
+	}
+	writeTimer := w.wait.timer
+	if writeTimer == nil {
+		t.Fatal("expected RateLimitedWriter to keep a reusable timer")
+	}
+	start = time.Now()
+	if _, err := w.Write(make([]byte, chunkBytes)); err != nil {
+		t.Fatalf("third Write() error = %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
+		t.Fatalf("third Write() took %v, want >= ~100ms throttle", elapsed)
+	}
+	if w.wait.timer != writeTimer {
+		t.Fatal("expected RateLimitedWriter timer to be reused")
+	}
+
+	reader := &testConn{reads: [][]byte{make([]byte, chunkBytes), make([]byte, chunkBytes), make([]byte, chunkBytes)}}
+	r := &RateLimitedReadCloser{
+		reader:  reader,
+		limiter: rate.NewLimiter(rate.Limit(rateBytesPerSec), burstBytes),
+		ctx:     context.Background(),
+	}
+	rbuf := make([]byte, chunkBytes)
+	start = time.Now()
+	if n, err := r.Read(rbuf); err != nil || n != chunkBytes {
+		t.Fatalf("first Read() = (%d, %v), want (%d, nil)", n, err, chunkBytes)
+	}
+	if elapsed := time.Since(start); elapsed > 60*time.Millisecond {
+		t.Fatalf("first Read() took %v, want immediate", elapsed)
+	}
+	start = time.Now()
+	if _, err := r.Read(rbuf); err != nil {
+		t.Fatalf("second Read() error = %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
+		t.Fatalf("second Read() took %v, want >= ~100ms throttle", elapsed)
+	}
+	readTimer := r.wait.timer
+	if readTimer == nil {
+		t.Fatal("expected RateLimitedReadCloser to keep a reusable timer")
+	}
+	start = time.Now()
+	if _, err := r.Read(rbuf); err != nil {
+		t.Fatalf("third Read() error = %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
+		t.Fatalf("third Read() took %v, want >= ~100ms throttle", elapsed)
+	}
+	if r.wait.timer != readTimer {
+		t.Fatal("expected RateLimitedReadCloser timer to be reused")
+	}
+
+	// Cancellation semantics preserved for both wrappers.
+	ctx, cancel := context.WithCancel(context.Background())
+	wc := &RateLimitedWriter{writer: &testConn{}, limiter: rate.NewLimiter(rate.Limit(1), 1), ctx: ctx}
+	if _, err := wc.Write([]byte("a")); err != nil {
+		t.Fatalf("first cancelled Write() error = %v", err)
+	}
+	cancel()
+	if _, err := wc.Write([]byte("a")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("second cancelled Write() error = %v, want context.Canceled", err)
+	}
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	rc := &RateLimitedReadCloser{
+		reader:  &testConn{reads: [][]byte{[]byte("a"), []byte("a")}},
+		limiter: rate.NewLimiter(rate.Limit(1), 1),
+		ctx:     ctx2,
+	}
+	cbuf := make([]byte, 8)
+	if n, err := rc.Read(cbuf); err != nil || n != 1 {
+		t.Fatalf("first cancelled Read() = (%d, %v), want (1, nil)", n, err)
+	}
+	cancel2()
+	if n, err := rc.Read(cbuf); !errors.Is(err, context.Canceled) || n != 1 {
+		t.Fatalf("second cancelled Read() = (%d, %v), want (1, context.Canceled)", n, err)
 	}
 }
 

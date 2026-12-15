@@ -123,11 +123,8 @@ func (u *userStats) aliveIPList() map[string]bool {
 //   - Per-connection rate limit token accumulation (amortized WaitN)
 type ConnTracker struct {
 	usersMu sync.RWMutex
-	users   map[int]*userStats  // userID → stats
-	uuidMap map[string]int      // UUID → userID (for lookup in RoutedConnection)
-	connMap map[string]net.Conn // connID → conn (only for force-close support)
-
-	idCounter atomic.Int64
+	users   map[int]*userStats // userID → stats
+	uuidMap map[string]int     // UUID → userID (for lookup in RoutedConnection)
 
 	// speedLimitFunc resolves a user UUID to a *rate.Limiter.
 	speedLimitFunc atomic.Pointer[func(uuid string) *rate.Limiter]
@@ -146,7 +143,6 @@ func NewConnTracker(_ int) *ConnTracker {
 	return &ConnTracker{
 		users:         make(map[int]*userStats),
 		uuidMap:       make(map[string]int),
-		connMap:       make(map[string]net.Conn),
 		globalDevices: make(map[int]map[string]bool),
 	}
 }
@@ -234,13 +230,6 @@ func (t *ConnTracker) RoutedConnection(
 		us.addConn(sourceIP)
 	}
 
-	connID := t.nextID()
-
-	// Store conn reference for force-close support
-	t.usersMu.Lock()
-	t.connMap[connID] = conn
-	t.usersMu.Unlock()
-
 	var lim *rate.Limiter
 	if slf := t.speedLimitFunc.Load(); slf != nil {
 		lim = (*slf)(uuid)
@@ -248,20 +237,16 @@ func (t *ConnTracker) RoutedConnection(
 
 	return &trackedConn{
 		Conn:     conn,
-		tracker:  t,
 		us:       us,
-		userID:   uid,
-		connID:   connID,
 		sourceIP: sourceIP,
 		limiter:  lim,
 		ctx:      ctx,
 	}
 }
 
-// RoutedPacketConnection wraps UDP with per-user counting (UDP not in connMap).
-// Note: UDP connections are NOT stored in connMap because connMap is typed as
-// map[string]net.Conn, but PacketConn is a different interface. Force-close
-// for UDP connections is handled directly via trackedPacketConn.Close().
+// RoutedPacketConnection wraps UDP with per-user counting and rate limiting.
+// UDP connections keep no force-close bookkeeping: Close only releases the
+// per-user connection and IP refcounts.
 func (t *ConnTracker) RoutedPacketConnection(
 	ctx context.Context, conn N.PacketConn,
 	metadata adapter.InboundContext,
@@ -291,8 +276,6 @@ func (t *ConnTracker) RoutedPacketConnection(
 		us.addConn(sourceIP)
 	}
 
-	connID := t.nextID()
-
 	var lim *rate.Limiter
 	if slf := t.speedLimitFunc.Load(); slf != nil {
 		lim = (*slf)(uuid)
@@ -300,10 +283,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 
 	return &trackedPacketConn{
 		PacketConn: conn,
-		tracker:    t,
 		us:         us,
-		userID:     uid,
-		connID:     connID,
 		sourceIP:   sourceIP,
 		limiter:    lim,
 		ctx:        ctx,
@@ -393,25 +373,6 @@ func (t *ConnTracker) checkDeviceGate(us *userStats, userID int, sourceIP string
 	return true
 }
 
-func (t *ConnTracker) nextID() string {
-	return "sb-" + formatInt36(t.idCounter.Add(1))
-}
-
-func formatInt36(n int64) string {
-	const digits = "0123456789abcdefghijklmnopqrstuvwxyz"
-	if n == 0 {
-		return "0"
-	}
-	var buf [13]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = digits[n%36]
-		n /= 36
-	}
-	return string(buf[i:])
-}
-
 // ─── Public API ─────────────────────────────────────────────────────────────
 
 // GetUserTraffic returns per-user cumulative traffic and alive IPs.
@@ -440,20 +401,6 @@ func (t *ConnTracker) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[i
 	return
 }
 
-// CloseByID force-closes a connection by its ID.
-func (t *ConnTracker) CloseByID(id string) bool {
-	t.usersMu.RLock()
-	conn, ok := t.connMap[id]
-	t.usersMu.RUnlock()
-	if !ok {
-		return false
-	}
-	if conn != nil {
-		conn.Close()
-	}
-	return true
-}
-
 // CloseByUUID force-closes ALL connections for a given user UUID.
 func (t *ConnTracker) CloseByUUID(uuid string) int {
 	// This is a no-op for now — sing-box doesn't expose per-user connection
@@ -475,21 +422,55 @@ func (t *ConnTracker) ActiveCount() int {
 	return total
 }
 
-// removeConnRef removes the connection reference from connMap on close.
-func (t *ConnTracker) removeConnRef(connID string) {
-	t.usersMu.Lock()
-	delete(t.connMap, connID)
-	t.usersMu.Unlock()
-}
-
 // ─── trackedConn (TCP) ──────────────────────────────────────────────────────
 
-// RateLimitedWriter wraps a Writer with non-blocking rate limiting.
-// Uses AllowN for instant checks and context-aware waiting when needed.
+// rateWait performs token-bucket waiting with a reusable timer so that a
+// throttled connection does not allocate a new time.Timer on every chunk.
+// A rateWait must not be used concurrently from multiple goroutines.
+type rateWait struct {
+	timer *time.Timer
+}
+
+// wait reserves n tokens from lim and blocks until they are available.
+// It returns nil once the tokens can be consumed, or ctx.Err() if the context
+// is cancelled first (the reservation is cancelled so tokens are restored).
+// delay == 0 (tokens already available) is the fast path and never touches
+// the timer.
+func (w *rateWait) wait(ctx context.Context, lim *rate.Limiter, n int) error {
+	if lim == nil || n <= 0 {
+		return nil
+	}
+
+	// A single ReserveN covers both the non-blocking check and the wait
+	// reservation, avoiding a second time.Now() and a second limiter lock.
+	resv := lim.ReserveN(time.Now(), n)
+	delay := resv.Delay()
+	if delay <= 0 {
+		return nil
+	}
+
+	if w.timer == nil {
+		w.timer = time.NewTimer(delay)
+	} else {
+		w.timer.Stop()
+		w.timer.Reset(delay)
+	}
+	select {
+	case <-w.timer.C:
+		return nil
+	case <-ctx.Done():
+		resv.Cancel()
+		w.timer.Stop()
+		return ctx.Err()
+	}
+}
+
+// RateLimitedWriter wraps a Writer with context-aware rate limiting.
 type RateLimitedWriter struct {
 	writer  io.Writer
 	limiter *rate.Limiter
 	ctx     context.Context
+	wait    rateWait
 }
 
 // Write implements io.Writer with rate limiting.
@@ -498,60 +479,33 @@ func (w *RateLimitedWriter) Write(b []byte) (int, error) {
 	if burst := w.limiter.Burst(); len(b) > burst {
 		b = b[:burst]
 	}
-
-	// Fast path: check if tokens available (non-blocking)
-	if w.limiter.AllowN(time.Now(), len(b)) {
-		return w.writer.Write(b)
+	if err := w.wait.wait(w.ctx, w.limiter, len(b)); err != nil {
+		return 0, err
 	}
-
-	// Slow path: wait for tokens with context cancellation support
-	resv := w.limiter.ReserveN(time.Now(), len(b))
-	if delay := resv.Delay(); delay > 0 {
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-			// Tokens available, proceed
-		case <-w.ctx.Done():
-			resv.Cancel()
-			return 0, w.ctx.Err()
-		}
-	}
-
 	return w.writer.Write(b)
 }
 
-// RateLimitedReadCloser wraps a Reader with non-blocking rate limiting.
+// RateLimitedReadCloser wraps a Reader with context-aware rate limiting.
 type RateLimitedReadCloser struct {
 	reader  io.Reader
 	limiter *rate.Limiter
 	ctx     context.Context
+	wait    rateWait
 }
 
 // Read implements io.Reader with rate limiting.
 func (r *RateLimitedReadCloser) Read(b []byte) (int, error) {
 	// Truncate to burst size
-	if burst := r.limiter.Burst(); len(b) > burst {
-		b = b[:burst]
+	if r.limiter != nil {
+		if burst := r.limiter.Burst(); len(b) > burst {
+			b = b[:burst]
+		}
 	}
 
 	n, err := r.reader.Read(b)
 	if n > 0 && r.limiter != nil {
-		// Fast path: check if tokens available
-		if !r.limiter.AllowN(time.Now(), n) {
-			// Slow path: wait with context cancellation
-			resv := r.limiter.ReserveN(time.Now(), n)
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-r.ctx.Done():
-					resv.Cancel()
-					return n, r.ctx.Err()
-				}
-			}
+		if werr := r.wait.wait(r.ctx, r.limiter, n); werr != nil {
+			return n, werr
 		}
 	}
 	return n, err
@@ -559,14 +513,16 @@ func (r *RateLimitedReadCloser) Read(b []byte) (int, error) {
 
 type trackedConn struct {
 	net.Conn
-	tracker  *ConnTracker
 	us       *userStats // per-user stats (upload/download atomics + IP tracking)
-	userID   int        // user ID for device tracking
-	connID   string
 	sourceIP string
 	limiter  *rate.Limiter
 	ctx      context.Context
 	closed   atomic.Bool
+
+	// Reusable timers for throttled reads/writes (one per direction, since
+	// Read and Write may run concurrently on different goroutines).
+	readWait  rateWait
+	writeWait rateWait
 }
 
 func (c *trackedConn) Read(b []byte) (int, error) {
@@ -581,20 +537,8 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 			c.us.upload.Add(int64(n)) // 从入站读取 = 用户上传
 		}
 		if c.limiter != nil {
-			// Non-blocking rate limiting
-			if !c.limiter.AllowN(time.Now(), n) {
-				resv := c.limiter.ReserveN(time.Now(), n)
-				if delay := resv.Delay(); delay > 0 {
-					timer := time.NewTimer(delay)
-					defer timer.Stop()
-					select {
-					case <-timer.C:
-						// Tokens available
-					case <-c.ctx.Done():
-						resv.Cancel()
-						return n, c.ctx.Err()
-					}
-				}
+			if werr := c.readWait.wait(c.ctx, c.limiter, n); werr != nil {
+				return n, werr
 			}
 		}
 	}
@@ -607,20 +551,8 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 		if burst := c.limiter.Burst(); len(b) > burst {
 			b = b[:burst]
 		}
-		// Non-blocking check first
-		if !c.limiter.AllowN(time.Now(), len(b)) {
-			resv := c.limiter.ReserveN(time.Now(), len(b))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-					return 0, c.ctx.Err()
-				}
-			}
+		if err := c.writeWait.wait(c.ctx, c.limiter, len(b)); err != nil {
+			return 0, err
 		}
 	}
 
@@ -636,7 +568,6 @@ func (c *trackedConn) Close() error {
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
 		}
-		c.tracker.removeConnRef(c.connID)
 	}
 	return c.Conn.Close()
 }
@@ -647,22 +578,12 @@ func (c *trackedConn) makeCountFunc(counter *atomic.Int64) N.CountFunc {
 	if c.limiter == nil {
 		return func(n int64) { counter.Add(n) }
 	}
+	lim := c.limiter
+	ctx := c.ctx
+	var waiter rateWait
 	return func(n int64) {
 		counter.Add(n)
-		// Non-blocking rate limiting with context cancellation
-		if !c.limiter.AllowN(time.Now(), int(n)) {
-			resv := c.limiter.ReserveN(time.Now(), int(n))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-				}
-			}
-		}
+		_ = waiter.wait(ctx, lim, int(n))
 	}
 }
 
@@ -688,14 +609,16 @@ func (c *trackedConn) WriterReplaceable() bool { return true }
 
 type trackedPacketConn struct {
 	N.PacketConn
-	tracker  *ConnTracker
 	us       *userStats
-	userID   int
-	connID   string
 	sourceIP string
 	limiter  *rate.Limiter
 	ctx      context.Context
 	closed   atomic.Bool
+
+	// Reusable timers for throttled reads/writes (one per direction, since
+	// ReadPacket and WritePacket may run concurrently on different goroutines).
+	readWait  rateWait
+	writeWait rateWait
 }
 
 func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, error) {
@@ -706,20 +629,8 @@ func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, err
 			c.us.upload.Add(n) // 从入站读取 = 用户上传
 		}
 		if c.limiter != nil {
-			// Non-blocking rate limiting with context cancellation
-			if !c.limiter.AllowN(time.Now(), int(n)) {
-				resv := c.limiter.ReserveN(time.Now(), int(n))
-				if delay := resv.Delay(); delay > 0 {
-					timer := time.NewTimer(delay)
-					defer timer.Stop()
-					select {
-					case <-timer.C:
-						// Tokens available
-					case <-c.ctx.Done():
-						resv.Cancel()
-						return dest, c.ctx.Err()
-					}
-				}
+			if werr := c.readWait.wait(c.ctx, c.limiter, int(n)); werr != nil {
+				return dest, werr
 			}
 		}
 	}
@@ -729,21 +640,9 @@ func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, err
 func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr) error {
 	n := int64(buffer.Len())
 
-	// Apply rate limiting before write
 	if c.limiter != nil {
-		if !c.limiter.AllowN(time.Now(), int(n)) {
-			resv := c.limiter.ReserveN(time.Now(), int(n))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-					return c.ctx.Err()
-				}
-			}
+		if err := c.writeWait.wait(c.ctx, c.limiter, int(n)); err != nil {
+			return err
 		}
 	}
 
@@ -759,7 +658,6 @@ func (c *trackedPacketConn) Close() error {
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
 		}
-		c.tracker.removeConnRef(c.connID)
 	}
 	return c.PacketConn.Close()
 }
@@ -768,22 +666,12 @@ func (c *trackedPacketConn) makeCountFunc(counter *atomic.Int64) N.CountFunc {
 	if c.limiter == nil {
 		return func(n int64) { counter.Add(n) }
 	}
+	lim := c.limiter
+	ctx := c.ctx
+	var waiter rateWait
 	return func(n int64) {
 		counter.Add(n)
-		// Non-blocking rate limiting with context cancellation
-		if !c.limiter.AllowN(time.Now(), int(n)) {
-			resv := c.limiter.ReserveN(time.Now(), int(n))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-				}
-			}
-		}
+		_ = waiter.wait(ctx, lim, int(n))
 	}
 }
 

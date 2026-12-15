@@ -623,15 +623,8 @@ func (s *SingBox) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, a
 	return traffic, aliveIPs, connCount, nil
 }
 
-// CloseConnection force-closes a specific connection by its ID.
-func (s *SingBox) CloseConnection(_ context.Context, connID string) error {
-	ct := s.connTrackerSafe()
-	if ct == nil {
-		return fmt.Errorf("not running")
-	}
-	if !ct.CloseByID(connID) {
-		nlog.Core().Debug("CloseConnection: connection not found (already closed?)", "id", connID)
-	}
+// CloseConnection is a no-op: sing-box does not track per-connection IDs.
+func (s *SingBox) CloseConnection(_ context.Context, _ string) error {
 	return nil
 }
 
