@@ -3,6 +3,7 @@ package model
 import "github.com/cedar2025/xboard-node/internal/config"
 
 type NodeSpec struct {
+	GroupRoutes     []GroupRoute
 	Protocol        string
 	ListenIP        string
 	ServerPort      int
@@ -78,6 +79,7 @@ type BrutalConfig struct {
 }
 
 type UserSpec struct {
+	GroupIDs    []int
 	ID          int
 	UUID        string
 	SpeedLimit  int

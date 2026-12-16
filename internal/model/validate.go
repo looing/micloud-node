@@ -29,6 +29,15 @@ func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
 		return fmt.Errorf("validate outbound tags: %w", err)
 	}
 	additionalTags := additionalTagNames(additionalOutboundSources)
+	if n.HasGroupRoutes() {
+		tags := append([]string(nil), additionalTags...)
+		for _, o := range n.CustomOutbounds {
+			tags = append(tags, o.Tag)
+		}
+		if err := n.ValidateGroupRoutes(tags); err != nil {
+			return err
+		}
+	}
 	availableTags := buildAvailableOutboundTags(n.CustomOutbounds, additionalTags)
 	if err := ValidateCustomOutboundsForKernel(n.CustomOutbounds, kernelType, additionalTags); err != nil {
 		return fmt.Errorf("validate custom outbounds: %w", err)

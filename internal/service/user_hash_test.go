@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"testing"
@@ -24,7 +25,7 @@ func TestUserHashCompatibility(t *testing.T) {
 	want := fmt.Sprintf("%x", h.Sum(nil))
 	for _, users := range [][]model.UserSpec{{a, b}, {b, a}} {
 		before := slices.Clone(users)
-		if computeUserHash(users) != want || !slices.Equal(users, before) {
+		if computeUserHash(users) != want || !reflect.DeepEqual(users, before) {
 			t.Fatal("hash changed or input mutated")
 		}
 	}
@@ -46,5 +47,20 @@ func BenchmarkUserHash(b *testing.B) {
 			}
 		})
 		slices.Reverse(users)
+	}
+}
+
+func TestRouteGroupChange(t *testing.T) {
+	a := model.UserSpec{ID: 1, UUID: "a", GroupIDs: []int{0}}
+	b := a
+	b.GroupIDs = []int{0, 10}
+	old, next := []model.UserSpec{a}, []model.UserSpec{b}
+	n := &model.NodeSpec{GroupRoutes: []model.GroupRoute{{GroupIDs: []int{10}}}}
+	if computeUserHash(old) == computeUserHash(next) || !n.GroupRoutesChanged(old, next) || !n.GroupRoutesChanged(next, old) {
+		t.Fatal("group-only change must refresh rules")
+	}
+	n.GroupRoutes = nil
+	if n.GroupRoutesChanged(old, next) {
+		t.Fatal("disabled policy must keep hot user update")
 	}
 }

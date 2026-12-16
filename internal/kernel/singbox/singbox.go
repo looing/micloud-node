@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"time"
 
@@ -133,9 +134,29 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 		nextTracker.SetDeviceLimitFunc(s.deviceLimitFunc)
 	}
 	instance.Router().AppendTracker(nextTracker)
+	// A changed route outbound needs a new box. Release the previous socket
+	// only after the replacement has parsed successfully and can be restored.
+	var previous adapter.InboundManager
+	if oldBox != nil && s.nodeConfig != nil && s.nodeConfig.ServerPort == nodeConfig.ServerPort &&
+		(s.nodeConfig.HasGroupRoutes() || nodeConfig.HasGroupRoutes()) {
+		previous = service.FromContext[adapter.InboundManager](oldCtx)
+		if previous == nil {
+			instance.Close()
+			cancel()
+			return fmt.Errorf("previous inbound manager missing")
+		}
+		if err := previous.Remove(s.nodeConfig.Protocol + "-in"); err != nil {
+			instance.Close()
+			cancel()
+			return fmt.Errorf("release previous inbound: %w", err)
+		}
+	}
 	if err := instance.Start(); err != nil {
 		instance.Close()
 		cancel()
+		if previous != nil {
+			err = errors.Join(err, s.restoreReload(previous, oldBox.Router(), true))
+		}
 		return fmt.Errorf("start sing-box: %w", err)
 	}
 
@@ -208,6 +229,10 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		return fmt.Errorf("not running")
 	}
 
+	// The router can swap rules but cannot add or replace an outbound.
+	if s.nodeConfig == nil || !reflect.DeepEqual(s.nodeConfig.GroupRoutes, nodeConfig.GroupRoutes) {
+		return fmt.Errorf("group routing changed; full restart required")
+	}
 	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
 	data, err := json.Marshal(cfgMap)
 	if err != nil {

@@ -15,7 +15,7 @@ const (
 	singboxGeoIPURL   = "https://github.com/SagerNet/sing-geoip/releases/latest/download/geoip.db"
 	singboxGeoSiteURL = "https://github.com/SagerNet/sing-geosite/releases/latest/download/geosite.db"
 	xrayGeoIPURL      = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
-	xrayGeoSiteURL    = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
+	xrayGeoSiteURL    = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
 )
 
 var httpClient = &http.Client{Timeout: 10 * time.Minute}

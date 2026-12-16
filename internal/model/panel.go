@@ -5,6 +5,9 @@ import (
 	"github.com/cedar2025/xboard-node/internal/panel"
 )
 
+type GroupRoute = panel.GroupRoute
+type GroupMatch = panel.GroupMatch
+
 func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 	if nc == nil {
 		return nil
@@ -87,6 +90,7 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 	}
 
 	return &NodeSpec{
+		GroupRoutes:         nc.GroupRoutes,
 		Protocol:            nc.Protocol,
 		ListenIP:            nc.ListenIP,
 		ServerPort:          nc.ServerPort,
@@ -139,7 +143,7 @@ func UserSpecsFromPanel(users []panel.User) []UserSpec {
 	}
 	out := make([]UserSpec, 0, len(users))
 	for _, user := range users {
-		out = append(out, UserSpec{ID: user.ID, UUID: user.UUID, SpeedLimit: user.SpeedLimit, DeviceLimit: user.DeviceLimit})
+		out = append(out, UserSpec{GroupIDs: user.GroupIDs, ID: user.ID, UUID: user.UUID, SpeedLimit: user.SpeedLimit, DeviceLimit: user.DeviceLimit})
 	}
 	return out
 }
@@ -226,6 +230,7 @@ func (n *NodeSpec) ToPanel() *panel.NodeConfig {
 	}
 
 	return &panel.NodeConfig{
+		GroupRoutes:         n.GroupRoutes,
 		Protocol:            n.Protocol,
 		ListenIP:            n.ListenIP,
 		ServerPort:          n.ServerPort,
@@ -270,7 +275,7 @@ func UserSpecsToPanel(users []UserSpec) []panel.User {
 	}
 	out := make([]panel.User, 0, len(users))
 	for _, user := range users {
-		out = append(out, panel.User{ID: user.ID, UUID: user.UUID, SpeedLimit: user.SpeedLimit, DeviceLimit: user.DeviceLimit})
+		out = append(out, panel.User{GroupIDs: user.GroupIDs, ID: user.ID, UUID: user.UUID, SpeedLimit: user.SpeedLimit, DeviceLimit: user.DeviceLimit})
 	}
 	return out
 }

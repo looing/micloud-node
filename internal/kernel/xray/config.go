@@ -91,6 +91,9 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	)
 
 	mergeCustomXray(cfg, kcfg)
+	if nc.HasGroupRoutes() {
+		applyGroupRoutes(cfg, nc, users)
+	}
 	return cfg
 }
 

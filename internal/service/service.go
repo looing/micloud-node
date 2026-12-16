@@ -18,6 +18,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
 	"github.com/cedar2025/xboard-node/internal/kernel"
+	"github.com/cedar2025/xboard-node/internal/kernel/geodata"
 	"github.com/cedar2025/xboard-node/internal/kernel/singbox"
 	"github.com/cedar2025/xboard-node/internal/kernel/xray"
 	"github.com/cedar2025/xboard-node/internal/limiter"
@@ -28,6 +29,9 @@ import (
 )
 
 type Service struct {
+	ruleSource *geodata.GroupSource
+	ruleHash   string
+
 	cfg          *config.Config
 	source       controlplane.Source
 	sink         controlplane.Sink
@@ -174,6 +178,8 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 	defer s.cert.Stop()
 
+	s.ruleSource = geodata.NewGroupSource(s.cfg.Kernel.GeoDataDir, cfgKernelType(s.cfg) != "xray")
+	defer s.ruleSource.Close()
 	// Handshake: get WS config + initial data in one call
 	if err := s.initialSetup(ctx); err != nil {
 		return fmt.Errorf("initial setup: %w", err)
@@ -201,12 +207,46 @@ func (s *Service) Run(ctx context.Context) error {
 
 	s.startWSClient(ctx)
 
+	// Check existing files after startup and retry failed daily downloads on
+	// the next hourly tick. Only the service loop may replace the live kernel.
+	ruleTimer := time.NewTimer(time.Minute)
+	defer ruleTimer.Stop()
+	type update struct {
+		spec *model.NodeSpec
+		hash string
+		err  error
+	}
+	updates := make(chan update, 1)
 	for {
 		select {
 		case <-ctx.Done():
 			s.pushReportSync()
 			return nil
 
+		case <-ruleTimer.C:
+			if !s.lastConfig.HasGroupRoutes() || !s.lastConfig.UsesRuleSets() {
+				ruleTimer.Reset(time.Hour)
+				continue
+			}
+			spec := s.lastConfig
+			names := groupNames(spec)
+			go func() {
+				hash, err := s.ruleSource.Sync(ctx, names, true)
+				updates <- update{spec, hash, err}
+			}()
+		case result := <-updates:
+			ruleTimer.Reset(time.Hour)
+			if result.err != nil {
+				nlog.Core().Warn("rule update failed; keeping active configuration", "error", result.err)
+				continue
+			}
+			if result.spec != s.lastConfig || result.hash == "" || result.hash == s.ruleHash {
+				continue
+			}
+			if len(s.lastUsers) == 0 || s.startKernel(s.lastConfig, s.lastUsers) {
+				s.ruleHash = result.hash
+				nlog.Core().Info("group rules updated")
+			}
 		case <-trackTicker.C:
 			s.trackAndEnforce(ctx)
 
@@ -287,7 +327,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		}
 		return fmt.Errorf("initial config is nil")
 	}
-	if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), bootstrap.Config, s.cert.TLSCert()); err != nil {
+	if err := s.prepareConfig(ctx, bootstrap.Config); err != nil {
 		return err
 	}
 
@@ -542,7 +582,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if newConfigHash == s.lastConfigHash {
 			return
 		}
-		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), event.Config, s.cert.TLSCert()); err != nil {
+		if err := s.prepareConfig(ctx, event.Config); err != nil {
 			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
 			return
 		}
@@ -651,7 +691,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	}
 
 	if result.config != nil {
-		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config, s.cert.TLSCert()); err != nil {
+		if err := s.prepareConfig(ctx, result.config); err != nil {
 			nlog.Core().Warn("runtime config validation failed", "error", err)
 			result.config = nil
 		} else {
@@ -770,11 +810,22 @@ func (s *Service) ensureRunning() bool {
 // applyUserUpdate replaces the full user set and hot-swaps the kernel.
 // Called from WS sync.users and REST polling.
 func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, newHash string) {
+	if s.lastConfig.HasGroupRoutes() && !s.kernel.IsRunning() && len(users) > 0 {
+		prev, hash := s.prepareUserState(users, newHash)
+		if !s.startKernel(s.lastConfig, users) {
+			s.restoreUserState(prev, hash)
+		}
+		return
+	}
 	if !s.ensureRunning() {
 		return
 	}
 
 	prevUsers, prevHash := s.prepareUserState(users, newHash)
+	if s.lastConfig.GroupRoutesChanged(prevUsers, users) {
+		s.applyChanges(ctx, true, false)
+		return
+	}
 	added, removed, err := s.kernel.UpdateUsers(users)
 	if err != nil {
 		nlog.Core().Warn(fmt.Sprintf("UpdateUsers failed, restarting kernel: %v", err))
@@ -798,6 +849,10 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			return
 		}
 		merged := mergeUsers(s.lastUsers, deltaUsers)
+		if s.lastConfig.GroupRoutesChanged(s.lastUsers, merged) || (s.lastConfig.HasGroupRoutes() && !s.kernel.IsRunning()) {
+			s.applyUserUpdate(ctx, merged, "")
+			return
+		}
 
 		if !s.ensureRunning() {
 			return
@@ -832,6 +887,10 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			return
 		}
 		filtered := subtractUsers(s.lastUsers, deltaUsers)
+		if s.lastConfig.GroupRoutesChanged(s.lastUsers, filtered) {
+			s.applyUserUpdate(ctx, filtered, "")
+			return
+		}
 
 		if !s.kernel.IsRunning() {
 			return
@@ -1145,6 +1204,14 @@ func computeUserHash(users []model.UserSpec) string {
 		h.Write([]byte(u.UUID))
 		binary.LittleEndian.PutUint64(buf[:], uint64(u.SpeedLimit))
 		h.Write(buf[:])
+		if len(u.GroupIDs) > 0 {
+			binary.LittleEndian.PutUint64(buf[:], uint64(len(u.GroupIDs)))
+			h.Write(buf[:])
+			for _, g := range u.GroupIDs {
+				binary.LittleEndian.PutUint64(buf[:], uint64(g))
+				h.Write(buf[:])
+			}
+		}
 		binary.LittleEndian.PutUint64(buf[:], uint64(u.DeviceLimit))
 		h.Write(buf[:])
 	}
@@ -1175,6 +1242,35 @@ func (s *Service) reportDevices() {
 }
 
 // ─── Runtime validation ─────────────────────────────────────────────────
+
+func groupNames(spec *model.NodeSpec) []string {
+	seen := map[string]bool{}
+	var names []string
+	for _, r := range spec.GroupRoutes {
+		for _, name := range r.Match.RuleSets {
+			if !seen[name] {
+				names = append(names, name)
+				seen[name] = true
+			}
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+func (s *Service) prepareConfig(ctx context.Context, spec *model.NodeSpec) error {
+	if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), spec, s.cert.TLSCert()); err != nil {
+		return err
+	}
+	if s.ruleSource != nil {
+		hash, err := s.ruleSource.Sync(ctx, groupNames(spec), false)
+		if err != nil {
+			return fmt.Errorf("prepare group rule sets: %w", err)
+		}
+		s.ruleHash = hash
+	}
+	return nil
+}
 
 func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model.NodeSpec, tls kernel.TLSCert) error {
 	if spec == nil {

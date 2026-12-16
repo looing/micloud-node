@@ -134,7 +134,7 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 		return err
 	}
 
-	pbConfig, err := serial.LoadJSONConfig(bytes.NewReader(data))
+	pbConfig, err := x.parseConfig(data)
 	if err != nil {
 		return fmt.Errorf("parse xray config: %w", err)
 	}
@@ -238,7 +238,7 @@ func (x *Xray) rollbackInbound(nc *model.NodeSpec, users []model.UserSpec, tls k
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := serial.LoadJSONConfig(bytes.NewReader(data))
+	cfg, err := x.parseConfig(data)
 	if err != nil {
 		return nil, err
 	}
@@ -725,6 +725,9 @@ func hexEncode(dst, src []byte) {
 // ensureGeoData downloads geo databases when routes reference geoip/geosite.
 func (x *Xray) ensureGeoData(nc *model.NodeSpec) {
 	needIP, needSite := kernel.NeedsGeoIP(nc.Routes), kernel.NeedsGeoSite(nc.Routes)
+	if nc.UsesRuleSets() {
+		needSite = true
+	}
 	if !needIP && !needSite {
 		return
 	}
@@ -732,7 +735,28 @@ func (x *Xray) ensureGeoData(nc *model.NodeSpec) {
 	if err := geodata.Ensure(dir, needIP, needSite, "xray"); err != nil {
 		nlog.Core().Warn("geo database unavailable", "error", err)
 	}
-	os.Setenv("XRAY_LOCATION_ASSET", dir)
+}
+
+// Serialize config parsing because Xray resolves its assets through a process-wide environment variable.
+var assetMu sync.Mutex
+
+func (x *Xray) parseConfig(data []byte) (*xrayCore.Config, error) {
+	assetMu.Lock()
+	defer assetMu.Unlock()
+	if x.cfg.GeoDataDir != "" {
+		old, ok := os.LookupEnv("XRAY_LOCATION_ASSET")
+		defer func() {
+			if ok {
+				os.Setenv("XRAY_LOCATION_ASSET", old)
+			} else {
+				os.Unsetenv("XRAY_LOCATION_ASSET")
+			}
+		}()
+		if err := os.Setenv("XRAY_LOCATION_ASSET", x.cfg.GeoDataDir); err != nil {
+			return nil, err
+		}
+	}
+	return serial.LoadJSONConfig(bytes.NewReader(data))
 }
 
 // marshalConfig builds the xray JSON config and returns the raw bytes.

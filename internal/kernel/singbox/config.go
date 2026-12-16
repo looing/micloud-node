@@ -92,6 +92,9 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	}
 
 	mergeCustomSingbox(cfg, kcfg)
+	if nc.HasGroupRoutes() {
+		applyGroupRoutes(cfg, nc, users, kcfg.GeoDataDir)
+	}
 	return cfg
 }
 

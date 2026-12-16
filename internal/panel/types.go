@@ -71,8 +71,8 @@ type MachineNode struct {
 
 // MachineNodesResponse is the response from GET /api/v2/server/machine/nodes.
 type MachineNodesResponse struct {
-	Nodes      []MachineNode      `json:"nodes"`
-	BaseConfig MachineBaseConfig  `json:"base_config"`
+	Nodes      []MachineNode     `json:"nodes"`
+	BaseConfig MachineBaseConfig `json:"base_config"`
 }
 
 // MachineBaseConfig holds polling intervals for machine mode.
@@ -81,8 +81,26 @@ type MachineBaseConfig struct {
 	PullInterval int `json:"pull_interval"`
 }
 
+type GroupMatch struct {
+	Domain       []string `json:"domain"`
+	DomainSuffix []string `json:"domain_suffix"`
+	IPCIDR       []string `json:"ip_cidr"`
+	RuleSets     []string `json:"rule_set"`
+	Network      []string `json:"network"`
+}
+
+type GroupRoute struct {
+	GroupIDs []int          `json:"groupIds"`
+	AllUsers bool           `json:"allUsers"`
+	Match    GroupMatch     `json:"match"`
+	Action   string         `json:"action"`
+	Protocol string         `json:"protocol"`
+	Settings map[string]any `json:"settings"`
+}
+
 // NodeConfig is the response from GET /api/v1/server/UniProxy/config
 type NodeConfig struct {
+	GroupRoutes []GroupRoute `json:"group_routes,omitempty"`
 	// NodeID is populated in machine-mode WS events for routing.
 	NodeID          int                    `json:"node_id,omitempty"`
 	Protocol        string                 `json:"protocol"`
@@ -253,6 +271,7 @@ type RouteAction struct {
 
 // User represents a user returned by the panel
 type User struct {
+	GroupIDs    []int  `json:"group_ids,omitempty"`
 	ID          int    `json:"id"`
 	UUID        string `json:"uuid"`
 	SpeedLimit  int    `json:"speed_limit"`  // Mbps, 0 = unlimited
