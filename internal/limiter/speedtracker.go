@@ -45,8 +45,8 @@ func (t *SpeedTracker) SetLogCallback(f SpeedTrackerLogCallback) {
 
 // UpdateBuckets updates the UUID→userID mapping and syncs existing limiters.
 func (t *SpeedTracker) UpdateBuckets() {
-	currentUsers := make([]model.UserSpec, 0, 32)
 	t.limiter.mu.RLock()
+	currentUsers := make([]model.UserSpec, 0, len(t.limiter.users))
 	for _, u := range t.limiter.users {
 		currentUsers = append(currentUsers, u)
 	}

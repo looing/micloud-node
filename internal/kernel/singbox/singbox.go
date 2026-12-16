@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/include"
+
 	singLog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/auth"
@@ -49,6 +50,7 @@ type SingBox struct {
 	// Created fresh on every Start (full restart).
 	// Survives Reload (hot-swap) since live connections persist.
 	connTracker *ConnTracker
+	draining    map[*ConnTracker]struct{}
 
 	// speedLimitFunc resolves a user UUID to a *rate.Limiter.
 	// Set once by SetSpeedLimitFunc and forwarded to every new ConnTracker.
@@ -57,10 +59,6 @@ type SingBox struct {
 	// deviceLimitFunc resolves a user UUID to (limit, hasLimit) for gate-keeping.
 	// Set once by SetDeviceLimitFunc and forwarded to every new ConnTracker.
 	deviceLimitFunc func(string) (int, bool)
-
-	// trackerRegistered prevents duplicate AppendTracker calls on the same
-	// Router instance during Reload. Reset to false on full restart.
-	trackerRegistered bool
 }
 
 func New(cfg config.KernelConfig) *SingBox {
@@ -102,7 +100,7 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	nlog.Core().Debug("sing-box config generated", "len", len(data))
 
 	ctx, cancel := context.WithCancel(context.Background())
-	ctx = include.Context(ctx)
+	ctx = nodeContext(ctx)
 
 	opts, err := singJSON.UnmarshalExtendedContext[option.Options](ctx, data)
 	if err != nil {
@@ -125,6 +123,16 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 		return fmt.Errorf("create sing-box instance: %w", err)
 	}
 
+	// Register before opening the new listener, once per new router.
+	nextTracker := newReplacementTracker(oldTracker)
+	nextTracker.SetUserMap(buildUserMap(users))
+	if s.speedLimitFunc != nil {
+		nextTracker.SetSpeedLimitFunc(s.speedLimitFunc)
+	}
+	if s.deviceLimitFunc != nil {
+		nextTracker.SetDeviceLimitFunc(s.deviceLimitFunc)
+	}
+	instance.Router().AppendTracker(nextTracker)
 	if err := instance.Start(); err != nil {
 		instance.Close()
 		cancel()
@@ -139,22 +147,22 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	s.nodeConfig = nodeConfig
 	s.tls = tls
 
-	// Fresh tracker on full restart.
-	s.connTracker = NewConnTracker(0)
-	s.connTracker.SetUserMap(buildUserMap(users))
-	if s.speedLimitFunc != nil {
-		s.connTracker.SetSpeedLimitFunc(s.speedLimitFunc)
-	}
-	if s.deviceLimitFunc != nil {
-		s.connTracker.SetDeviceLimitFunc(s.deviceLimitFunc)
-	}
-
-	s.trackerRegistered = false
-	s.registerTracker(ctx)
+	s.connTracker = nextTracker
 
 	// Recycle old instance in background — drain then close.
 	if oldBox != nil {
-		go recycleOldBox(oldBox, oldCancel, oldCtx, oldTracker)
+		if s.draining == nil {
+			s.draining = make(map[*ConnTracker]struct{})
+		}
+		if oldTracker != nil {
+			s.draining[oldTracker] = struct{}{}
+		}
+		go func() {
+			recycleOldBox(oldBox, oldCancel, oldCtx, oldTracker)
+			s.mu.Lock()
+			delete(s.draining, oldTracker)
+			s.mu.Unlock()
+		}()
 	}
 
 	nlog.Core().Debug("sing-box started", "users", len(users))
@@ -221,11 +229,11 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		return fmt.Errorf("router not available")
 	}
 
-	// Update routing rules
+	if len(opts.Inbounds) != 1 || s.nodeConfig == nil {
+		return fmt.Errorf("reload requires one managed inbound and a running configuration")
+	}
 	if err := router.UpdateRules(opts.Route.Rules, opts.Route.RuleSet); err != nil {
-		nlog.Core().Debug("routing reload failed", "error", err)
-	} else {
-		nlog.Core().Debug("sing-box routing reloaded")
+		return fmt.Errorf("update routing: %w", err)
 	}
 
 	nopFactory := singLog.NewNOPFactory()
@@ -289,15 +297,23 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 			}
 		}
 
-		// Config mismatch or incremental update failure: Reconstruct Inbound.
-		// Remove the existing inbound first so im.Create() can bind the same port.
-		// im.Create() cannot atomically swap a TCP listener — it tries to start the
-		// new socket before the old one is closed, causing "address already in use".
-		// The brief listen gap (< 1 ms) is far less disruptive than a full restart.
-		_ = im.Remove(tag) // ignore error when tag doesn't exist yet
+		// On a port change Manager.Create starts the replacement before
+		// closing the previous listener. A failed bind leaves it available.
+		oldTag := s.nodeConfig.Protocol + "-in"
+		samePort := nodeConfig.ServerPort == s.nodeConfig.ServerPort
+		if samePort {
+			if err := im.Remove(oldTag); err != nil {
+				return errors.Join(err, s.restoreReload(im, router, false))
+			}
+		}
 		logger := nopFactory.NewLogger(fmt.Sprintf("inbound/%s[%s]", inb.Type, tag))
 		if err := im.Create(s.ctx, router, logger, tag, inb.Type, inb.Options); err != nil {
-			return fmt.Errorf("recreate inbound %s: %w", tag, err)
+			return errors.Join(fmt.Errorf("recreate inbound %s: %w", tag, err), s.restoreReload(im, router, samePort))
+		}
+		if !samePort && oldTag != tag {
+			if err := im.Remove(oldTag); err != nil {
+				return fmt.Errorf("remove previous inbound: %w", err)
+			}
 		}
 	}
 
@@ -314,21 +330,30 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	return nil
 }
 
-// registerTracker wires the ConnTracker to the current Router exactly once.
-// The ConnTracker handles both byte counting and optional rate limiting
-// in a single wrapper, so no additional trackers are needed.
-func (s *SingBox) registerTracker(ctx context.Context) {
-	if s.trackerRegistered {
-		return
+// restoreReload runs under mu. A failed bind may have already replaced the
+// route table and, on the same port, removed the original listener.
+func (s *SingBox) restoreReload(im adapter.InboundManager, router adapter.Router, restoreListener bool) error {
+	data, err := json.Marshal(buildConfig(s.cfg, s.nodeConfig, s.users, s.tls))
+	if err != nil {
+		return fmt.Errorf("serialize rollback: %w", err)
 	}
-	router := service.FromContext[adapter.Router](ctx)
-	if router == nil {
-		return
+	opts, err := singJSON.UnmarshalExtendedContext[option.Options](s.ctx, data)
+	if err != nil {
+		return fmt.Errorf("parse rollback: %w", err)
 	}
-	if s.connTracker != nil {
-		router.AppendTracker(s.connTracker)
+	if err := router.UpdateRules(opts.Route.Rules, opts.Route.RuleSet); err != nil {
+		return fmt.Errorf("restore rules: %w", err)
 	}
-	s.trackerRegistered = true
+	if restoreListener {
+		if len(opts.Inbounds) != 1 {
+			return fmt.Errorf("missing previous inbound")
+		}
+		old := opts.Inbounds[0]
+		if err := im.Create(s.ctx, router, singLog.NewNOPFactory().NewLogger(old.Tag), old.Tag, old.Type, old.Options); err != nil {
+			return fmt.Errorf("restore listener: %w", err)
+		}
+	}
+	return nil
 }
 
 func (s *SingBox) Stop() {
@@ -720,11 +745,23 @@ func (s *SingBox) rebuildInboundsLocked(users []model.UserSpec) error {
 
 // ─── Observability ──────────────────────────────────────────────────────────
 func (s *SingBox) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int, err error) {
-	ct := s.connTrackerSafe()
+	s.mu.RLock()
+	ct := s.connTracker
+	var retired []*ConnTracker
+	for old := range s.draining {
+		retired = append(retired, old)
+	}
+	s.mu.RUnlock()
 	if ct == nil {
 		return nil, nil, 0, nil
 	}
 	traffic, aliveIPs, connCount = ct.GetUserTraffic()
+	// Shared byte totals are already included in the current snapshot.
+	for _, old := range retired {
+		_, ips, n := old.GetUserTraffic()
+		aliveIPs = kernel.MergeAliveIPs(aliveIPs, ips)
+		connCount += n
+	}
 	return traffic, aliveIPs, connCount, nil
 }
 

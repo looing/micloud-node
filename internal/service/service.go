@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"sort"
 	"strings"
@@ -61,6 +60,7 @@ type Service struct {
 
 	// pushActive prevents overlapping push/pull goroutines.
 	pushActive atomic.Bool
+	pushDone   <-chan struct{} // assigned and read on the service loop only
 	pullActive atomic.Bool
 	// pullResults delivers async pullViaAPI results back to the main goroutine.
 	pullResults chan pullResult
@@ -91,6 +91,7 @@ type pullResult struct {
 type apiBackoff struct {
 	mu            sync.Mutex
 	skipRemaining int
+	delay         int
 }
 
 func (b *apiBackoff) shouldSkip() bool {
@@ -106,17 +107,15 @@ func (b *apiBackoff) shouldSkip() bool {
 func (b *apiBackoff) onSuccess() {
 	b.mu.Lock()
 	b.skipRemaining = 0
+	b.delay = 0
 	b.mu.Unlock()
 }
 
 func (b *apiBackoff) onFailure() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.skipRemaining <= 0 {
-		b.skipRemaining = 1
-	} else if b.skipRemaining < 8 {
-		b.skipRemaining *= 2
-	}
+	b.delay = min(8, max(1, b.delay*2))
+	b.skipRemaining = b.delay
 }
 
 func New(cfg *config.Config) *Service {
@@ -678,7 +677,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		if usersChanged && !configChanged {
 			s.applyUserUpdate(ctx, result.users, result.userHash)
 		} else if usersChanged {
-			s.updateUserState(result.users)
+			s.prepareUserState(result.users, result.userHash)
 		}
 	}
 
@@ -693,10 +692,10 @@ func (s *Service) updateUserState(users []model.UserSpec) {
 	if users == nil {
 		users = []model.UserSpec{}
 	}
-	_, _ = s.prepareUserState(users)
+	s.prepareUserState(users, "")
 }
 
-func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.UserSpec, prevHash string) {
+func (s *Service) prepareUserState(users []model.UserSpec, newHash string) (prevUsers []model.UserSpec, prevHash string) {
 	if users == nil {
 		users = []model.UserSpec{}
 	}
@@ -712,7 +711,10 @@ func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.Us
 	s.metricsMu.Lock()
 	s.lastUsers = append([]model.UserSpec(nil), users...)
 	s.metricsMu.Unlock()
-	s.lastUserHash = computeUserHash(users)
+	if newHash == "" {
+		newHash = computeUserHash(users)
+	}
+	s.lastUserHash = newHash
 	return prevUsers, prevHash
 }
 
@@ -772,7 +774,7 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		return
 	}
 
-	prevUsers, prevHash := s.prepareUserState(users)
+	prevUsers, prevHash := s.prepareUserState(users, newHash)
 	added, removed, err := s.kernel.UpdateUsers(users)
 	if err != nil {
 		nlog.Core().Warn(fmt.Sprintf("UpdateUsers failed, restarting kernel: %v", err))
@@ -780,9 +782,6 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 			s.restoreUserState(prevUsers, prevHash)
 		}
 		return
-	}
-	if newHash != "" {
-		s.lastUserHash = newHash
 	}
 	if s.nodeLog != nil && (added > 0 || removed > 0) {
 		s.nodeLog.Info(fmt.Sprintf("users updated: +%d -%d", added, removed))
@@ -813,7 +812,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			}
 		}
 
-		prevUsers, prevHash := s.prepareUserState(merged)
+		prevUsers, prevHash := s.prepareUserState(merged, "")
 		added, err := s.kernel.AddUsers(deltaUsers)
 		if err != nil {
 			nlog.Core().Warn(fmt.Sprintf("AddUsers failed: %v, falling back to UpdateUsers", err))
@@ -838,7 +837,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			return
 		}
 
-		prevUsers, prevHash := s.prepareUserState(filtered)
+		prevUsers, prevHash := s.prepareUserState(filtered, "")
 		removed, err := s.kernel.RemoveUsers(deltaUsers)
 		if err != nil {
 			nlog.Core().Warn(fmt.Sprintf("RemoveUsers failed: %v, falling back to UpdateUsers", err))
@@ -920,19 +919,26 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 
 	// If config changed, delegate to kernel.Reload. The kernel implementation
 	// decides whether to hot-swap users, reconstruct inbounds, or restart itself.
-	if configChanged && s.kernel.IsRunning() {
-		if err := s.kernel.Reload(s.lastConfig, s.lastUsers, s.cert.TLSCert()); err != nil {
-			nlog.Core().Warn(fmt.Sprintf("reload failed, restarting: %v", err))
-			s.startKernel(s.lastConfig, s.lastUsers)
-		} else {
+	if s.kernel.IsRunning() {
+		if err := s.kernel.Reload(s.lastConfig, s.lastUsers, s.cert.TLSCert()); err == nil {
 			s.appliedState.Config = s.lastConfig
 			s.appliedState.Users = s.lastUsers
 			if s.nodeLog != nil {
 				s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
 			}
+			return
+		} else {
+			nlog.Core().Warn(fmt.Sprintf("reload failed, restarting: %v", err))
 		}
-	} else if !s.kernel.IsRunning() {
-		s.startKernel(s.lastConfig, s.lastUsers)
+	}
+	if !s.startKernel(s.lastConfig, s.lastUsers) {
+		// A failed snapshot must remain eligible for the next push or poll.
+		s.lastConfigHash = ""
+		if s.appliedState.Config != nil && s.kernel.IsRunning() {
+			s.metricsMu.Lock()
+			s.lastConfig = s.appliedState.Config
+			s.metricsMu.Unlock()
+		}
 	}
 }
 
@@ -982,7 +988,10 @@ func (s *Service) pushReportAsync() {
 	metrics := s.buildMetrics(status)
 	metrics["kernel_status"] = s.kernel.IsRunning()
 
+	done := make(chan struct{})
+	s.pushDone = done
 	go func() {
+		defer close(done)
 		defer s.pushActive.Store(false)
 		if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
 			nlog.Core().Warn("failed to push report", "error", err)
@@ -1005,6 +1014,17 @@ func (s *Service) pushReportSync() {
 	if !s.sink.SupportsReporting() {
 		return
 	}
+	// Leave room in the 15-second shutdown window for reporting and
+	// kernel shutdown. A failed in-flight request restores its batch first.
+	if s.pushDone != nil {
+		select {
+		case <-s.pushDone:
+		case <-time.After(2 * time.Second):
+			nlog.Core().Warn("previous report still pending at shutdown")
+		}
+	}
+	// The regular tracking tick may be several seconds behind the kernel.
+	s.trackAndEnforce(context.Background())
 	traffic := s.tracker.FlushTraffic()
 	aliveIPs := s.tracker.FlushAliveIPs()
 	online := s.tracker.CurrentOnline()
@@ -1108,16 +1128,21 @@ func computeConfigHash(cfg *model.NodeSpec) string {
 // computeUserHash returns a deterministic hash of the user list for change detection.
 // Uses direct byte encoding instead of binary.Write to avoid reflection overhead.
 func computeUserHash(users []model.UserSpec) string {
-	sorted := make([]model.UserSpec, len(users))
-	copy(sorted, users)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
+	sorted := users
+	for i := 1; i < len(users); i++ {
+		if users[i].ID < users[i-1].ID {
+			sorted = append([]model.UserSpec(nil), users...)
+			sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
+			break
+		}
+	}
 
 	h := sha256.New()
 	var buf [8]byte
 	for _, u := range sorted {
 		binary.LittleEndian.PutUint64(buf[:], uint64(u.ID))
 		h.Write(buf[:])
-		io.WriteString(h, u.UUID)
+		h.Write([]byte(u.UUID))
 		binary.LittleEndian.PutUint64(buf[:], uint64(u.SpeedLimit))
 		h.Write(buf[:])
 		binary.LittleEndian.PutUint64(buf[:], uint64(u.DeviceLimit))
@@ -1134,8 +1159,8 @@ func (s *Service) sendDeviceBatch() {
 		return
 	}
 
-	devices := s.tracker.FlushAliveIPs()
-	// FlushAliveIPs returns nil if no changes since last flush
+	devices := s.tracker.FlushDeviceIPs()
+	// Device pushes and HTTP reports deduplicate independently.
 	if devices == nil {
 		nlog.Core().Debug("device snapshot unchanged, skipping")
 		return

@@ -13,7 +13,6 @@ import (
 // snapshot is an immutable point-in-time view of tracker state.
 // It is swapped atomically so readers never block writers.
 type snapshot struct {
-	traffic   map[int][2]int64        // userID → [upload, download] delta
 	aliveIPs  map[int]map[string]bool // userID → set of source IPs
 	online    map[int]int             // userID → distinct IP count
 	connCount int
@@ -30,10 +29,7 @@ type snapshot struct {
 // not O(connections).
 //
 // Thread safety: Process() acquires mu to update internal state, then
-// atomically publishes a new snapshot. All read methods (Flush*,
-// CurrentOnline, LogStats, *Speed) read the snapshot lock-free.
-// This eliminates contention between the 10s Process tick and the 60s
-// flush/push tick.
+// atomically publishes a snapshot. Pending traffic is protected by mu.
 type Tracker struct {
 	mu sync.Mutex
 
@@ -49,25 +45,19 @@ type Tracker struct {
 	// Readers load this pointer without any lock.
 	live atomic.Pointer[snapshot]
 
-	// aliveIPsBuf is a reusable buffer for FlushAliveIPs output.
-	// Avoids allocating a new map+slice every 60s.
-	aliveIPsBuf map[int][]string
-
-	// lastAliveIPsHash detects changes to avoid duplicate reports.
-	lastAliveIPsHash string
+	// HTTP reports and WebSocket pushes have independent delivery schedules.
+	lastDeviceIPsHash string
+	lastAliveIPsHash  string
 }
 
 func New() *Tracker {
 	t := &Tracker{
 		lastSeen:       make(map[int][2]int64),
 		pendingTraffic: make(map[int][2]int64),
-		aliveIPsBuf:    make(map[int][]string),
 	}
 	// Publish initial empty snapshot.
 	t.live.Store(&snapshot{
-		traffic:  make(map[int][2]int64),
 		aliveIPs: make(map[int]map[string]bool),
-		online:   make(map[int]int),
 	})
 	return t
 }
@@ -121,7 +111,6 @@ func (t *Tracker) Process(
 
 	// Publish new snapshot (readers will see this atomically).
 	t.live.Store(&snapshot{
-		traffic:   copyTrafficMap(t.pendingTraffic),
 		aliveIPs:  kernelAliveIPs, // kernel provides fresh copy each tick
 		online:    online,
 		connCount: connCount,
@@ -131,7 +120,7 @@ func (t *Tracker) Process(
 }
 
 // FlushTraffic returns accumulated per-user traffic and resets the pending buffer.
-// Lock-free: reads from live snapshot, then acquires mu only to drain.
+// Swap buffers under mu so the caller owns the returned map.
 func (t *Tracker) FlushTraffic() map[int][2]int64 {
 	t.mu.Lock()
 	data := t.pendingTraffic
@@ -159,43 +148,30 @@ func (t *Tracker) HasTraffic() bool {
 	return len(t.pendingTraffic) > 0
 }
 
-// FlushAliveIPs returns per-user alive IPs.
-// Reuses internal buffer. Returns nil if unchanged.
-func (t *Tracker) FlushAliveIPs() map[int][]string {
-	s := t.live.Load()
+// FlushAliveIPs gives the asynchronous HTTP writer its own snapshot.
+func (t *Tracker) FlushAliveIPs() map[int][]string { return t.flushIPs(&t.lastAliveIPsHash) }
 
+// FlushDeviceIPs tracks WebSocket changes independently of HTTP retries.
+func (t *Tracker) FlushDeviceIPs() map[int][]string { return t.flushIPs(&t.lastDeviceIPsHash) }
+
+func (t *Tracker) flushIPs(last *string) map[int][]string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
-	// Calculate hash of current aliveIPs
-	currentHash := calcAliveIPsHash(s.aliveIPs)
-
-	// If no changes, return nil to avoid duplicate reporting
-	if currentHash == t.lastAliveIPsHash {
+	s := t.live.Load()
+	hash := calcAliveIPsHash(s.aliveIPs)
+	if hash == *last {
 		return nil
 	}
-
-	t.lastAliveIPsHash = currentHash
-
-	// Clear old buffer entries.
-	for k := range t.aliveIPsBuf {
-		delete(t.aliveIPsBuf, k)
-	}
-
-	// Fill buffer from snapshot.
+	*last = hash
+	out := make(map[int][]string, len(s.aliveIPs))
 	for uid, ips := range s.aliveIPs {
-		buf := t.aliveIPsBuf[uid]
-		if buf == nil {
-			buf = make([]string, 0, len(ips))
-		}
-		buf = buf[:0]
+		list := make([]string, 0, len(ips))
 		for ip := range ips {
-			buf = append(buf, ip)
+			list = append(list, ip)
 		}
-		t.aliveIPsBuf[uid] = buf
+		out[uid] = list
 	}
-
-	return t.aliveIPsBuf
+	return out
 }
 
 // calcAliveIPsHash computes a deterministic hash for change detection.
@@ -236,6 +212,9 @@ func calcAliveIPsHash(aliveIPs map[int]map[string]bool) string {
 // Lock-free: reads from live snapshot.
 func (t *Tracker) CurrentOnline() map[int]int {
 	s := t.live.Load()
+	if s.online == nil {
+		return nil
+	}
 	cp := make(map[int]int, len(s.online))
 	for k, v := range s.online {
 		cp[k] = v
@@ -243,33 +222,17 @@ func (t *Tracker) CurrentOnline() map[int]int {
 	return cp
 }
 
-// RestoreAliveIPs merges alive IPs back in (used when push to panel fails).
-// Note: this operates on the buffer, which will be overwritten next Process().
+// RestoreAliveIPs retries the latest snapshot, never resurrecting stale devices.
 func (t *Tracker) RestoreAliveIPs(data map[int][]string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for uid, ipList := range data {
-		ips := t.aliveIPsBuf[uid]
-		if ips == nil {
-			ips = make([]string, 0, len(ipList))
-		}
-		// Use map for O(n) dedup instead of O(n²) linear search
-		existMap := make(map[string]struct{}, len(ips)+len(ipList))
-		for _, existing := range ips {
-			existMap[existing] = struct{}{}
-		}
-		for _, ip := range ipList {
-			if _, exists := existMap[ip]; !exists {
-				ips = append(ips, ip)
-				existMap[ip] = struct{}{}
-			}
-		}
-		t.aliveIPsBuf[uid] = ips
+	if len(data) == 0 {
+		return
 	}
+	t.mu.Lock()
+	t.lastAliveIPsHash = ""
+	t.mu.Unlock()
 }
 
-// LogStats logs current tracking statistics.
-// Lock-free: reads from live snapshot.
+// LogStats reads the current connection snapshot without locking.
 func (t *Tracker) LogStats() {
 	s := t.live.Load()
 	nlog.TrackerStats(s.connCount, len(s.online))
@@ -297,13 +260,4 @@ func (t *Tracker) InboundSpeed() int64 {
 // Lock-free: reads from live snapshot.
 func (t *Tracker) OutboundSpeed() int64 {
 	return t.live.Load().outSpeed / 10
-}
-
-// copyTrafficMap creates a shallow copy of the traffic map.
-func copyTrafficMap(src map[int][2]int64) map[int][2]int64 {
-	dst := make(map[int][2]int64, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
 }

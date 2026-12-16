@@ -26,12 +26,16 @@ var ipPool = sync.Pool{
 
 // ─── Per-user statistics ────────────────────────────────────────────────────
 
-// userStats holds per-user traffic counters and alive IP tracking.
-// Traffic counters are lock-free atomics (read on every packet).
-// IP tracking uses a lightweight mutex (only touched at connect/disconnect).
-type userStats struct {
+// byteTotals is shared by connections for one user ID across instance swaps.
+type byteTotals struct {
 	upload   atomic.Int64
 	download atomic.Int64
+}
+
+// Only byte totals span kernel instances. Connection counts and IPs stay
+// local so an old box can drain without waiting for the new clients.
+type userStats struct {
+	*byteTotals
 
 	mu        sync.RWMutex   // RWMutex for concurrent reads
 	ips       map[string]int // sourceIP → refcount (number of active conns from that IP)
@@ -146,6 +150,20 @@ func NewConnTracker(_ int) *ConnTracker {
 	}
 }
 
+// newReplacementTracker shares the live atomics, including bytes written by
+// old connections after the swap. Never copy a used atomic value.
+func newReplacementTracker(previous *ConnTracker) *ConnTracker {
+	next := NewConnTracker(0)
+	if previous != nil {
+		previous.usersMu.RLock()
+		for id, us := range previous.users {
+			next.users[id] = &userStats{byteTotals: us.byteTotals, ips: make(map[string]int)}
+		}
+		previous.usersMu.RUnlock()
+	}
+	return next
+}
+
 // SetSpeedLimitFunc configures the per-user speed limit lookup.
 func (t *ConnTracker) SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter) {
 	t.speedLimitFunc.Store(&fn)
@@ -164,7 +182,7 @@ func (t *ConnTracker) SetUserMap(m map[string]int) {
 	t.uuidMap = m
 	for _, uid := range m {
 		if _, ok := t.users[uid]; !ok {
-			t.users[uid] = &userStats{ips: make(map[string]int)}
+			t.users[uid] = &userStats{byteTotals: new(byteTotals), ips: make(map[string]int)}
 		}
 	}
 	t.usersMu.Unlock()
@@ -665,16 +683,18 @@ func (c *trackedPacketConn) UnwrapPacketReader() (N.PacketReader, []N.CountFunc)
 	if c.us == nil {
 		return c.PacketConn, nil
 	}
-	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.download)}
+	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.upload)}
 }
 
 func (c *trackedPacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc) {
 	if c.us == nil {
 		return c.PacketConn, nil
 	}
-	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.upload)}
+	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.download)}
 }
 
+// Generic packet unwrapping must not bypass the counters. The count-aware
+// copy path still unwraps via the explicit methods above.
 func (c *trackedPacketConn) Upstream() any           { return c.PacketConn }
-func (c *trackedPacketConn) ReaderReplaceable() bool { return true }
-func (c *trackedPacketConn) WriterReplaceable() bool { return true }
+func (c *trackedPacketConn) ReaderReplaceable() bool { return false }
+func (c *trackedPacketConn) WriterReplaceable() bool { return false }

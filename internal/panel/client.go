@@ -140,7 +140,8 @@ func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online
 		}()
 	}
 
-	if len(online) > 0 {
+	// nil means no sample. An empty object clears stale online counts.
+	if online != nil {
 		o := onlineMapPool.Get().(map[string]int)
 		for uid, count := range online {
 			o[strconv.Itoa(uid)] = count

@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,9 +17,9 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/uuid"
 	xrayCore "github.com/xtls/xray-core/core"
+	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
 	"github.com/xtls/xray-core/features/inbound"
 	"github.com/xtls/xray-core/features/stats"
-	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	xrayProxy "github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
@@ -32,8 +34,8 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/kernel/geodata"
-	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
 const (
@@ -44,6 +46,11 @@ const (
 	startTimeout = 30 * time.Second
 )
 
+type drainingInstance struct {
+	stats      stats.Manager
+	dispatcher *LimitDispatcher
+}
+
 // Xray implements kernel.Kernel by embedding xray-core as a Go library.
 //
 // Lifecycle:  Start  →  running  →  Stop / Reload
@@ -53,7 +60,8 @@ const (
 //   - instance.Start() and instance.Close() run OUTSIDE the lock.
 //   - running (atomic) gates fast-path checks in IsRunning / GetConnections.
 type Xray struct {
-	cfg config.KernelConfig
+	lifecycle sync.Mutex // serialize listener handoffs and shutdown
+	cfg       config.KernelConfig
 
 	// mu protects instance, limitDispatcher, users, protocol, inboundTag,
 	// lastKernelHash, and cumTraffic. Never held during slow I/O.
@@ -67,6 +75,7 @@ type Xray struct {
 	inboundTag      string
 	lastKernelHash  string
 	cumTraffic      map[int][2]int64
+	draining        map[*xrayCore.Instance]drainingInstance
 	speedLimitFunc  func(string) *rate.Limiter
 
 	// running is set after a successful Start and cleared before shutdown.
@@ -116,6 +125,8 @@ func (x *Xray) Protocols() []string {
 //	Phase 5 – RecycleOld: close old in background    (non-blocking)
 func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	// ── Phase 1: Build config (no shared state) ─────────────────────────
+	x.lifecycle.Lock()
+	defer x.lifecycle.Unlock()
 	x.ensureGeoData(nodeConfig)
 
 	data, err := marshalConfig(x.cfg, nodeConfig, users, tls)
@@ -138,15 +149,65 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	}
 
 	// ── Phase 3: Start new (no lock, potentially slow) ──────────────────
+	if len(pbConfig.Inbound) == 0 {
+		inst.Close()
+		return fmt.Errorf("missing xray inbound")
+	}
+	x.mu.Lock()
+	prev, previousConfig, previousTag := x.instance, x.nodeConfig, x.inboundTag
+	previousUsers, previousTLS := x.users, x.tls
+	x.mu.Unlock()
+	var manager inbound.Manager
+	var restore *xrayCore.InboundHandlerConfig
+	if prev != nil {
+		manager, _ = prev.GetFeature(inbound.ManagerType()).(inbound.Manager)
+		if manager == nil {
+			inst.Close()
+			return fmt.Errorf("missing previous inbound manager")
+		}
+		if previousConfig.ServerPort == nodeConfig.ServerPort {
+			// Compile a rollback handler with the latest hot-updated user list before
+			// releasing the listener. Existing TCP streams drain on the old instance.
+			restore, err = x.rollbackInbound(previousConfig, previousUsers, previousTLS)
+			if err != nil {
+				inst.Close()
+				return err
+			}
+			if err = manager.RemoveHandler(context.Background(), previousTag); err != nil {
+				inst.Close()
+				return fmt.Errorf("release old listener: %w", err)
+			}
+		}
+	}
 	if err := startWithTimeout(inst, startTimeout); err != nil {
 		inst.Close()
+		if restore != nil {
+			if rollbackErr := xrayCore.AddInboundHandler(prev, restore); rollbackErr != nil {
+				x.running.Store(false)
+				return fmt.Errorf("%w; restore previous listener: %v", err, rollbackErr)
+			}
+		}
 		return err
+	}
+	// A different port can be bound before retiring the old listener.
+	if manager != nil && restore == nil {
+		if err = manager.RemoveHandler(context.Background(), previousTag); err != nil {
+			inst.Close()
+			return fmt.Errorf("retire previous listener: %w", err)
+		}
 	}
 
 	// ── Phase 4: Swap old → new (brief kernel lock) ─────────────────────
 	x.mu.Lock()
 	old := x.instance
 	oldLD := x.limitDispatcher
+	if old != nil {
+		if x.draining == nil {
+			x.draining = make(map[*xrayCore.Instance]drainingInstance)
+		}
+		mgr, _ := old.GetFeature(stats.ManagerType()).(stats.Manager)
+		x.draining[old] = drainingInstance{stats: mgr, dispatcher: oldLD}
+	}
 	x.instance = inst
 	x.limitDispatcher = ld
 	x.users = users
@@ -154,13 +215,13 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	x.tls = tls
 	x.protocol = nodeConfig.Protocol
 	x.inboundTag = nodeConfig.Protocol + "-in"
-	x.cumTraffic = make(map[int][2]int64)
+
 	x.lastKernelHash = kernel.ComputeHash(nodeConfig, users)
 	x.running.Store(true)
 	x.mu.Unlock()
 
 	// ── Phase 5: Recycle old (background, non-blocking) ─────────────────
-	closeOld(old, oldLD)
+	x.closeOld(old, oldLD)
 
 	x.updateDispatcherLimits(users)
 	x.updateBandwidthLimits(users)
@@ -172,14 +233,26 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	return nil
 }
 
+func (x *Xray) rollbackInbound(nc *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) (*xrayCore.InboundHandlerConfig, error) {
+	data, err := marshalConfig(x.cfg, nc, users, tls)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := serial.LoadJSONConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if len(cfg.Inbound) != 1 {
+		return nil, fmt.Errorf("expected one previous inbound")
+	}
+	return cfg.Inbound[0], nil
+}
+
 // Reload updates dispatcher limits and handles configuration changes.
 // Since Xray does not support granular inbound reconstruction without an
 // instance restart for most transport/TLS settings, it triggers a full restart
 // if any kernel-affecting fields (hash mismatch) have changed.
 func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	x.updateDispatcherLimits(users)
-	x.updateBandwidthLimits(users)
-
 	newHash := kernel.ComputeHash(nodeConfig, users)
 
 	x.mu.Lock()
@@ -187,6 +260,8 @@ func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ke
 	if same {
 		x.users = users
 		x.mu.Unlock()
+		x.updateDispatcherLimits(users)
+		x.updateBandwidthLimits(users)
 		nlog.Core().Debug("xray: limits updated, kernel configuration unchanged")
 		return nil
 	}
@@ -198,6 +273,8 @@ func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ke
 
 // Stop gracefully shuts down the kernel, draining active connections first.
 func (x *Xray) Stop() {
+	x.lifecycle.Lock()
+	defer x.lifecycle.Unlock()
 	x.running.Store(false)
 
 	x.mu.Lock()
@@ -210,7 +287,7 @@ func (x *Xray) Stop() {
 	if ld != nil {
 		drainConns(ld, drainTimeout)
 	}
-	closeOld(inst, ld)
+	x.closeOld(inst, ld)
 }
 
 func (x *Xray) IsRunning() bool { return x.running.Load() }
@@ -232,14 +309,32 @@ func (x *Xray) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliv
 
 	x.mu.Lock()
 	ld := x.limitDispatcher
-	traffic, err = x.aggregateStats()
-	x.mu.Unlock()
-	if err != nil {
-		return nil, nil, 0, err
+	if x.instance == nil {
+		x.mu.Unlock()
+		return nil, nil, 0, nil
 	}
+	var retired []*LimitDispatcher
+	for _, old := range x.draining {
+		if old.stats != nil {
+			x.collectCounters(old.stats)
+		}
+		if old.dispatcher != nil {
+			retired = append(retired, old.dispatcher)
+		}
+	}
+	if mgr, ok := x.instance.GetFeature(stats.ManagerType()).(stats.Manager); ok {
+		x.collectCounters(mgr)
+	}
+	traffic = maps.Clone(x.cumTraffic)
+	x.mu.Unlock()
 
 	if ld != nil {
 		aliveIPs, connCount = ld.GetConnectionState()
+	}
+	for _, d := range retired {
+		ips, count := d.GetConnectionState()
+		aliveIPs = kernel.MergeAliveIPs(aliveIPs, ips)
+		connCount += count
 	}
 	return traffic, aliveIPs, connCount, nil
 }
@@ -314,7 +409,7 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 		x.users = merged
 		x.mu.Unlock()
 		x.updateDispatcherLimits(merged)
-	x.updateBandwidthLimits(merged)
+		x.updateBandwidthLimits(merged)
 		return 0, nil
 	}
 
@@ -671,7 +766,7 @@ func startWithTimeout(inst *xrayCore.Instance, timeout time.Duration) error {
 // closeOld shuts down a previously running instance and its dispatcher.
 // Recycling happens in a background goroutine to prevent the main thread
 // from blocking on slow connection draining, enabling "hitless" reload.
-func closeOld(inst *xrayCore.Instance, ld *LimitDispatcher) {
+func (x *Xray) closeOld(inst *xrayCore.Instance, ld *LimitDispatcher) {
 	if inst == nil {
 		return
 	}
@@ -682,6 +777,15 @@ func closeOld(inst *xrayCore.Instance, ld *LimitDispatcher) {
 		if ld != nil {
 			drainConns(ld, 5*time.Minute)
 		}
+		// Read the last deltas before releasing the retired manager.
+		x.mu.Lock()
+		if old, ok := x.draining[inst]; ok {
+			if old.stats != nil {
+				x.collectCounters(old.stats)
+			}
+			delete(x.draining, inst)
+		}
+		x.mu.Unlock()
 		// 2. Hard close
 		inst.Close()
 		if ld != nil {
@@ -703,43 +807,51 @@ func drainConns(ld *LimitDispatcher, timeout time.Duration) {
 	}
 }
 
-// aggregateStats is a fallback path that reads xray's built-in stats counters
-// when LimitDispatcher is not available. Returns per-user cumulative traffic.
-// Must be called with x.mu held.
-func (x *Xray) aggregateStats() (map[int][2]int64, error) {
-	sm := x.instance.GetFeature(stats.ManagerType())
-	if sm == nil {
-		return nil, nil
+// collectCounters drains each counter exactly once into service-lifetime
+// cumulative totals. The caller holds x.mu, including during final drain.
+func (x *Xray) collectCounters(mgr stats.Manager) {
+	add := func(id, dir int, c stats.Counter) {
+		if c == nil {
+			return
+		}
+		if delta := c.Set(0); delta > 0 {
+			total := x.cumTraffic[id]
+			total[dir] += delta
+			x.cumTraffic[id] = total
+		}
 	}
-	mgr, ok := sm.(stats.Manager)
-	if !ok {
-		return nil, nil
+	// The built-in manager also exposes counters of recently removed users.
+	if all, ok := mgr.(interface {
+		VisitCounters(func(string, stats.Counter) bool)
+	}); ok {
+		all.VisitCounters(func(name string, c stats.Counter) bool {
+			user, ok := strings.CutPrefix(name, "user>>>user@")
+			if !ok {
+				return true
+			}
+			raw, direction, ok := strings.Cut(user, ">>>traffic>>>")
+			if !ok {
+				return true
+			}
+			id, err := strconv.Atoi(raw)
+			if err != nil {
+				return true
+			}
+			switch direction {
+			case "uplink":
+				add(id, 0, c)
+			case "downlink":
+				add(id, 1, c)
+			}
+			return true
+		})
+		return
 	}
-
-	traffic := make(map[int][2]int64)
 	for _, u := range x.users {
-		email := userEmail(u.ID)
-
-		var dUp, dDown int64
-		if c := mgr.GetCounter(fmt.Sprintf("user>>>%s>>>traffic>>>uplink", email)); c != nil {
-			dUp = c.Set(0)
-		}
-		if c := mgr.GetCounter(fmt.Sprintf("user>>>%s>>>traffic>>>downlink", email)); c != nil {
-			dDown = c.Set(0)
-		}
-
-		if dUp > 0 || dDown > 0 {
-			cum := x.cumTraffic[u.ID]
-			cum[0] += dUp
-			cum[1] += dDown
-			x.cumTraffic[u.ID] = cum
-		}
-
-		if cum := x.cumTraffic[u.ID]; cum[0] > 0 || cum[1] > 0 {
-			traffic[u.ID] = cum
-		}
+		prefix := "user>>>" + userEmail(u.ID) + ">>>traffic>>>"
+		add(u.ID, 0, mgr.GetCounter(prefix+"uplink"))
+		add(u.ID, 1, mgr.GetCounter(prefix+"downlink"))
 	}
-	return traffic, nil
 }
 
 // updateBandwidthLimits configures the patched xray-core bandwidth feature

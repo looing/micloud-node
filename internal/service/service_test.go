@@ -96,7 +96,7 @@ func (f *fakeKernel) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) { f.de
 func (f *fakeKernel) UpdateGlobalDevices(users map[int][]string) { _ = users }
 func (f *fakeKernel) ClearGlobalDevices() {}
 
-func newTestService(k *fakeKernel) *Service {
+func newTestService(k kernel.Kernel) *Service {
 	sharedLimiter := limiter.New()
 	s := &Service{
 		kernel:       k,
