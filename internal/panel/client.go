@@ -102,12 +102,8 @@ func (c *Client) Handshake() (*HandshakeResponse, error) {
 	return &hs, nil
 }
 
-// Report sends consolidated traffic + alive + status data to the panel.
-// The optional metrics map allows the node to submit richer telemetry
-// (active connections, per-core CPU, GC stats, limiter hits, etc.)
-// without changing the core schema of status.
+// Report sends node traffic, presence and runtime metrics. Host telemetry is collected via SSH.
 func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online map[int]int,
-	cpu float64, mem, swap, disk [2]uint64,
 	metrics map[string]interface{},
 ) error {
 	payload := make(map[string]interface{})
@@ -154,14 +150,6 @@ func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online
 			onlineMapPool.Put(o)
 		}()
 	}
-
-	status := map[string]interface{}{
-		"cpu":  cpu,
-		"mem":  map[string]interface{}{"total": mem[0], "used": mem[1]},
-		"swap": map[string]interface{}{"total": swap[0], "used": swap[1]},
-		"disk": map[string]interface{}{"total": disk[0], "used": disk[1]},
-	}
-	payload["status"] = status
 
 	if len(metrics) > 0 {
 		payload["metrics"] = metrics
@@ -340,21 +328,6 @@ func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
 		return nil, fmt.Errorf("decode machine nodes: %w", err)
 	}
 	return &out, nil
-}
-
-// ReportMachineStatus sends machine-level load metrics to the panel.
-// netIn/netOut are bytes/sec; negative values mean "unavailable" (first sample).
-func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64) error {
-	payload := map[string]interface{}{
-		"cpu":  cpu,
-		"mem":  map[string]interface{}{"total": mem[0], "used": mem[1]},
-		"swap": map[string]interface{}{"total": swap[0], "used": swap[1]},
-		"disk": map[string]interface{}{"total": disk[0], "used": disk[1]},
-	}
-	if netIn >= 0 && netOut >= 0 {
-		payload["net"] = map[string]interface{}{"in_speed": netIn, "out_speed": netOut}
-	}
-	return c.postJSON("/api/v2/server/machine/status", payload)
 }
 
 // injectAuth writes authentication fields into a payload map.

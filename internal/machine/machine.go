@@ -12,7 +12,6 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
 	"github.com/cedar2025/xboard-node/internal/model"
-	"github.com/cedar2025/xboard-node/internal/monitor"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/cedar2025/xboard-node/internal/panel"
 	"github.com/cedar2025/xboard-node/internal/service"
@@ -29,10 +28,11 @@ type nodeHandle struct {
 //   - discovers nodes via GET /machine/nodes
 //   - starts / stops Service instances as nodes are added / removed
 //   - maintains a shared WS connection that demuxes events by node_id
-//   - reports machine-level load via POST /machine/status
+//   - streams machine telemetry even when no proxy nodes are attached
 type Orchestrator struct {
-	cfg    *config.Config
-	client *panel.Client // machine-level client (no node_id)
+	Version string
+	cfg     *config.Config
+	client  *panel.Client // machine-level client (no node_id)
 
 	mu    sync.Mutex
 	nodes map[int]*nodeHandle // node_id → handle
@@ -52,7 +52,6 @@ type Orchestrator struct {
 	runCtx context.Context
 
 	pullInterval time.Duration
-	pushInterval time.Duration
 }
 
 // New creates a machine orchestrator from the given config.
@@ -73,12 +72,20 @@ func New(cfg *config.Config) *Orchestrator {
 
 // Run is the main loop. It blocks until ctx is cancelled.
 func (o *Orchestrator) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	o.runCtx = ctx
+	go o.agent(ctx)
 	nodesResp, err := o.client.GetMachineNodes()
-	if err != nil {
-		return fmt.Errorf("initial node discovery: %w", err)
+	for delay := 5 * time.Second; err != nil; delay = min(delay*2, 5*time.Minute) {
+		nlog.Core().Warn("initial discovery unavailable; will retry", "after", delay)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(delay):
+		}
+		nodesResp, err = o.client.GetMachineNodes()
 	}
-
 	o.applyIntervals(nodesResp.BaseConfig)
 	nlog.Core().Info(fmt.Sprintf("machine %d: discovered %d nodes",
 		o.cfg.Machine.MachineID, len(nodesResp.Nodes)))
@@ -93,9 +100,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	}
 
 	discoveryTicker := time.NewTicker(o.pullInterval)
-	statusTicker := time.NewTicker(o.pushInterval)
 	defer discoveryTicker.Stop()
-	defer statusTicker.Stop()
 
 	for {
 		select {
@@ -106,8 +111,6 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		case <-discoveryTicker.C:
 			o.rediscover(ctx)
 
-		case <-statusTicker.C:
-			o.reportMachineStatus()
 		}
 	}
 }
@@ -252,21 +255,6 @@ func (o *Orchestrator) rediscover(ctx context.Context) {
 	}
 }
 
-// ─── Machine status reporting ────────────────────────────────────────────
-
-func (o *Orchestrator) reportMachineStatus() {
-	s := monitor.Collect()
-	if err := o.client.ReportMachineStatus(
-		s.CPU,
-		[2]uint64{s.MemTotal, s.MemUsed},
-		[2]uint64{s.SwapTotal, s.SwapUsed},
-		[2]uint64{s.DiskTotal, s.DiskUsed},
-		s.NetInSpeed, s.NetOutSpeed,
-	); err != nil {
-		nlog.Core().Warn("machine status report failed", "error", err)
-	}
-}
-
 // ─── WS mux ─────────────────────────────────────────────────────────────
 
 func (o *Orchestrator) tryStartWS(ctx context.Context) {
@@ -369,10 +357,7 @@ func (o *Orchestrator) applyIntervals(bc panel.MachineBaseConfig) {
 	if o.pullInterval < 30*time.Second {
 		o.pullInterval = 60 * time.Second
 	}
-	o.pushInterval = time.Duration(bc.PushInterval) * time.Second
-	if o.pushInterval < 10*time.Second {
-		o.pushInterval = 60 * time.Second
-	}
+
 }
 
 // ─── Virtual PushClient ─────────────────────────────────────────────────

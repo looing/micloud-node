@@ -15,6 +15,9 @@ func TestReportOnlinePresence(t *testing.T) {
 			w.WriteHeader(400)
 			return
 		}
+		if _, ok := body["status"]; ok {
+			t.Error("unexpected host telemetry")
+		}
 		received <- string(body["online"])
 	})
 	defer server.Close()
@@ -26,7 +29,7 @@ func TestReportOnlinePresence(t *testing.T) {
 		{map[int]int{}, "{}"},
 		{nil, ""},
 	} {
-		if e := client.Report(nil, nil, tc.online, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil); e != nil {
+		if e := client.Report(nil, nil, tc.online, nil); e != nil {
 			t.Fatal(e)
 		}
 		if got := <-received; got != tc.want {

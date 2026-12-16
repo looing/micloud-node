@@ -1052,7 +1052,7 @@ func (s *Service) pushReportAsync() {
 	go func() {
 		defer close(done)
 		defer s.pushActive.Store(false)
-		if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
+		if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, Metrics: metrics}); err != nil {
 			nlog.Core().Warn("failed to push report", "error", err)
 			if len(traffic) > 0 {
 				s.tracker.RestoreTraffic(traffic)
@@ -1091,13 +1091,13 @@ func (s *Service) pushReportSync() {
 	metrics := s.buildMetrics(status)
 	metrics["kernel_status"] = s.kernel.IsRunning()
 
-	if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
+	if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, Metrics: metrics}); err != nil {
 		nlog.Core().Warn("failed to push final report", "error", err)
 	}
 }
 
 // buildMetrics aggregates node-level metrics to be reported to the panel.
-// This includes active connections, per-core CPU, GC stats, API call stats,
+// This includes active connections, GC stats, API call stats,
 // WebSocket status, and limiter hit counts.
 func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 	s.metricsMu.RLock()
@@ -1120,17 +1120,6 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 	// Speed
 	m["inbound_speed"] = s.tracker.InboundSpeed()
 	m["outbound_speed"] = s.tracker.OutboundSpeed()
-
-	// Per-core CPU usage (if available).
-	if len(status.CPUPerCore) > 0 {
-		m["cpu_per_core"] = status.CPUPerCore
-	}
-
-	m["load"] = map[string]interface{}{
-		"load1":  status.Load1,
-		"load5":  status.Load5,
-		"load15": status.Load15,
-	}
 
 	// Speed Limiter metrics
 	m["speed_limiter"] = map[string]interface{}{
