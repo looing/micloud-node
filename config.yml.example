@@ -1,4 +1,4 @@
-# Xboard Node Configuration
+# miCloud Node Configuration
 # Top-level settings are inherited by all instances. Instance overrides take precedence.
 #
 # Full loadable sample (WARP outbound + unified route): config.example.warp.yml

@@ -40,7 +40,7 @@ try {
             $env:GOARCH = $arch
             $file = Join-Path $env:TEMP ("node-check-" + [guid]::NewGuid() + ".elf")
             try {
-                Invoke-NodeCheck build -p 4 -mod=readonly -ldflags '-s -w' -tags $tags -o $file ./cmd/xboard-node
+                Invoke-NodeCheck build -p 4 -mod=readonly -ldflags '-s -w' -tags $tags -o $file ./cmd/micloud-node
                 $stream = [IO.File]::OpenRead($file)
                 try {
                     $header = New-Object byte[] 20
@@ -85,7 +85,7 @@ try {
     Write-Host 'Using Windows sing-tun monitor synchronization patch'
     if ($Stage -eq 'BuildWindows') {
         $env:CGO_ENABLED = '0'
-        Invoke-NodeCheck build -mod=readonly -o "$prefix.exe" ./cmd/xboard-node
+        Invoke-NodeCheck build -mod=readonly -o "$prefix.exe" ./cmd/micloud-node
         Write-Host "Built $prefix.exe"
         return
     }

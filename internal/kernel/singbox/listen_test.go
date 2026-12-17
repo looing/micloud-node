@@ -3,8 +3,8 @@ package singbox
 import (
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/kernel"
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/looing/micloud-node/internal/kernel"
+	"github.com/looing/micloud-node/internal/model"
 )
 
 func TestInboundListenIP(t *testing.T) {

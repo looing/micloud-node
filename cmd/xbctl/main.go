@@ -17,20 +17,25 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/looing/micloud-node/internal/config"
+	"github.com/looing/micloud-node/internal/installation"
 	"gopkg.in/yaml.v3"
 )
 
+var (
+	appName                = installation.Name()
+	defaultInstallRoot     = "/etc/" + appName
+	defaultConfigPath      = defaultInstallRoot + "/config.yml"
+	defaultMetaPath        = defaultInstallRoot + "/install-meta.json"
+	defaultCredentialsPath = defaultInstallRoot + "/credentials.env"
+	defaultBinaryPath      = "/usr/local/bin/" + appName
+	serviceName            = appName + ".service"
+	serviceFilePath        = "/etc/systemd/system/" + serviceName
+)
+
 const (
-	defaultConfigPath      = "/etc/xboard-node/config.yml"
-	defaultMetaPath        = "/etc/xboard-node/install-meta.json"
-	defaultCredentialsPath = "/etc/xboard-node/credentials.env"
-	defaultBinaryPath      = "/usr/local/bin/xboard-node"
-	defaultCLIPath         = "/usr/local/bin/xbctl"
-	serviceName            = "xboard-node.service"
-	serviceFilePath        = "/etc/systemd/system/xboard-node.service"
-	defaultInstallRoot     = "/etc/xboard-node"
-	downloadBase           = "https://github.com/looing/xboard-node/releases"
+	defaultCLIPath = "/usr/local/bin/xbctl"
+	downloadBase   = "https://github.com/looing/micloud-node/releases"
 )
 
 var (
@@ -54,7 +59,7 @@ type fileRootConfig struct {
 	WS        *config.WSConfig   `yaml:"ws,omitempty"`
 	Runtime   *fileRuntimeConfig `yaml:"runtime,omitempty"`
 	Cert      *config.CertConfig `yaml:"cert,omitempty"`
-	Instances []fileInstance      `yaml:"instances,omitempty"`
+	Instances []fileInstance     `yaml:"instances,omitempty"`
 }
 
 type fileInstance struct {
@@ -202,7 +207,7 @@ func printUsage() {
   xbctl list [--output text|json]
   xbctl instance list [--output text|json]
   xbctl instance get <id> [--output text|json]
-  xbctl config init --mode node|machine --panel-url URL --token TOKEN [flags]
+  xbctl config init --mode node|machine --panel-url URL --token-stdin [flags]
   xbctl config health-port [--config PATH]
   xbctl service status|start|stop|restart|enable|disable|logs
   xbctl health
@@ -225,7 +230,7 @@ shortcuts:
 }
 
 func runStatus() error {
-	fmt.Println("xboard-node status")
+	fmt.Println("miCloud Node status")
 	fmt.Println()
 
 	// Version from install-meta.json
@@ -403,10 +408,10 @@ func runUpgrade(args []string) error {
 
 	binaryDir := filepath.Dir(defaultBinaryPath)
 	cliDir := filepath.Dir(defaultCLIPath)
-	newBinary := filepath.Join(binaryDir, ".xboard-node.new")
+	newBinary := filepath.Join(binaryDir, ".micloud-node.new")
 	newCLI := filepath.Join(cliDir, ".xbctl.new")
 
-	binaryURL := resolveDownloadURL(fmt.Sprintf("xboard-node-linux-%s", arch), version)
+	binaryURL := resolveDownloadURL(fmt.Sprintf("micloud-node-linux-%s", arch), version)
 	cliURL := resolveDownloadURL(fmt.Sprintf("xbctl-linux-%s", arch), version)
 
 	fmt.Printf("Downloading %s...\n", binaryURL)
@@ -1156,8 +1161,8 @@ func latestInstanceID(instances []*config.Config) string {
 
 func regenerateServiceFile() error {
 	unit := fmt.Sprintf(`[Unit]
-Description=Xboard Node Backend
-Documentation=https://github.com/looing/xboard-node
+Description=miCloud Node
+Documentation=https://github.com/looing/micloud-node
 After=network-online.target
 Wants=network-online.target
 
@@ -1233,6 +1238,14 @@ func runConfigInit(args []string) error {
 	)
 
 	for i := 0; i < len(args); i++ {
+		if args[i] == "--token-stdin" {
+			value, err := readToken(os.Stdin)
+			if err != nil {
+				return err
+			}
+			token = value
+			continue
+		}
 		if i+1 >= len(args) {
 			break
 		}
@@ -1348,7 +1361,7 @@ func runConfigInit(args []string) error {
 	inst.InstanceID = instanceID
 
 	if installRoot == "" {
-		installRoot = "/etc/xboard-node"
+		installRoot = defaultInstallRoot
 	}
 	inst.Kernel.ConfigDir = filepath.Join(installRoot, "instances", instanceID)
 
@@ -1558,4 +1571,16 @@ func runConfigHealthPort(args []string) error {
 		fmt.Println(root.Config.HealthPort)
 	}
 	return nil
+}
+
+func readToken(r io.Reader) (string, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, 4098))
+	if err != nil {
+		return "", err
+	}
+	value := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
+	if len(value) > 4096 || strings.TrimSpace(value) == "" || strings.ContainsAny(value, "\x00\r\n") {
+		return "", errors.New("expected a single nonempty token on stdin")
+	}
+	return value, nil
 }

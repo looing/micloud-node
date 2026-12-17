@@ -1,4 +1,8 @@
-# xboard-node
+# miCloud Node
+
+原 Xboard-Node，支持 miCloud Gateway 的节点服务和独立监控 Agent。新装使用 `micloud-node.service`、`/etc/micloud-node` 和 `/usr/local/bin/micloud-node`。旧服务沿用原名称与目录，避免生成第二套实例。管理命令仍为 `xbctl`。发布同时提供新旧二进制文件名，下载与升级使用 [looing/micloud-node](https://github.com/looing/micloud-node)。
+
+先发布包含两种文件名的版本，再启用新版安装脚本和 Panel 快捷部署。旧版 xbctl 内置旧仓库地址。若原地址不可用，使用新仓库的安装脚本执行 `sudo bash install.sh upgrade`，保留原配置。新装可显式指定同一版本的本地二进制文件。
 
 Node backend for [Xboard](https://github.com/cedar2025/Xboard). Supports `sing-box` / `xray-core` dual kernels.
 
@@ -17,13 +21,14 @@ Node backend for [Xboard](https://github.com/cedar2025/Xboard). Supports `sing-b
 ### Installer (Linux systemd)
 
 ```bash
-# Node mode
-curl -fsSL https://raw.githubusercontent.com/looing/xboard-node/main/install.sh | \
-  sudo bash -s -- --mode node --panel https://panel.example.com --token TOKEN --node-id 1
-
-# Machine mode
-curl -fsSL https://raw.githubusercontent.com/looing/xboard-node/main/install.sh | \
-  sudo bash -s -- --mode machine --panel https://panel.example.com --token TOKEN --machine-id 1
+curl -fsSL https://raw.githubusercontent.com/looing/micloud-node/main/install.sh -o install.sh
+# Review the script before running it. Choose machine or node mode.
+sudo -v
+read -rs -p 'Machine token: ' token
+printf '%s\n' "$token" | sudo -n bash install.sh --mode machine --panel https://panel.example.com --token-stdin --machine-id 1
+unset token
+# For node mode, use --mode node and --node-id instead of --machine-id.
+```
 
 ## xbctl
 
@@ -32,8 +37,8 @@ Run `xbctl` after installation for help. Common commands:
 ```bash
 xbctl list                          # list all instances
 xbctl status                        # running status
-xbctl bind add-node --panel URL --token TOKEN --node-id 1
-xbctl bind add-machine --panel URL --token TOKEN --machine-id 1
+printf '%s\n' "$node_token" | xbctl bind add-node --panel-url URL --token-stdin --node-id 1
+printf '%s\n' "$machine_token" | xbctl bind add-machine --panel-url URL --token-stdin --machine-id 1
 xbctl bind remove-node --panel URL --node-id 1
 xbctl service restart
 ```

@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/panel"
+	"github.com/looing/micloud-node/internal/config"
+	"github.com/looing/micloud-node/internal/panel"
 )
 
 func TestNodeSpecFromPanelValidated(t *testing.T) {

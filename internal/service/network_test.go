@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/looing/micloud-node/internal/model"
 )
 
 func exchange(c net.Conn, msg []byte, timeout time.Duration) error {

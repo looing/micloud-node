@@ -6,10 +6,10 @@ import (
 	"encoding/pem"
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/kernel"
-	"github.com/cedar2025/xboard-node/internal/model"
-	"github.com/cedar2025/xboard-node/internal/panel"
+	"github.com/looing/micloud-node/internal/config"
+	"github.com/looing/micloud-node/internal/kernel"
+	"github.com/looing/micloud-node/internal/model"
+	"github.com/looing/micloud-node/internal/panel"
 )
 
 var testKernelCfg = config.KernelConfig{

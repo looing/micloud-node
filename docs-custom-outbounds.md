@@ -2,7 +2,7 @@
 
 ## Quick Example
 
-A single settings format works on both Xray and sing-box kernels — Xboard-Node
+A single settings format works on both Xray and sing-box kernels — miCloud Node
 translates it into each kernel's native structure at config generation time.
 
 ```json

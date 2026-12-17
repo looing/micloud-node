@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/model"
-	"github.com/cedar2025/xboard-node/internal/nlog"
-	"github.com/cedar2025/xboard-node/internal/panel"
+	"github.com/looing/micloud-node/internal/config"
+	"github.com/looing/micloud-node/internal/model"
+	"github.com/looing/micloud-node/internal/nlog"
+	"github.com/looing/micloud-node/internal/panel"
 )
 
 // MachinePanelControlPlane implements ControlPlane for a single node running

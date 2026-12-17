@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/kernel"
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/looing/micloud-node/internal/kernel"
+	"github.com/looing/micloud-node/internal/model"
 	"github.com/sagernet/sing-box/transport/trojan"
 	"github.com/sagernet/sing-shadowsocks/shadowaead"
 	vmess "github.com/sagernet/sing-vmess"

@@ -4,7 +4,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/looing/micloud-node/internal/model"
 	xrayCore "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/stats"
 )

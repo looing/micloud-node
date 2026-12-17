@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/cedar2025/xboard-node/internal/kernel/geodata"
+	"github.com/looing/micloud-node/internal/kernel/geodata"
 	"github.com/xtls/xray-core/app/router"
 	"google.golang.org/protobuf/proto"
 	"net"
@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/kernel"
-	"github.com/cedar2025/xboard-node/internal/kernel/singbox"
-	"github.com/cedar2025/xboard-node/internal/kernel/xray"
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/looing/micloud-node/internal/config"
+	"github.com/looing/micloud-node/internal/kernel"
+	"github.com/looing/micloud-node/internal/kernel/singbox"
+	"github.com/looing/micloud-node/internal/kernel/xray"
+	"github.com/looing/micloud-node/internal/model"
 )
 
 // Loopback only. The stub terminates SOCKS CONNECT locally and never dials the destination.

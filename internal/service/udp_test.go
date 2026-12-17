@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/looing/micloud-node/internal/model"
 	"github.com/sagernet/sing-vmess/vless"
 	M "github.com/sagernet/sing/common/metadata"
 )

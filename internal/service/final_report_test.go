@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/tracker"
+	"github.com/looing/micloud-node/internal/tracker"
 )
 
 // Exercise the actual HTTP report from the real TCP stream, including a

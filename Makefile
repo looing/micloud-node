@@ -6,17 +6,17 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME) -X m
 
 # Build for current platform
 build:
-	go build -ldflags "$(LDFLAGS)" -tags "with_quic with_utls with_wireguard with_gvisor with_clash_api" -o xboard-node ./cmd/xboard-node
+	go build -ldflags "$(LDFLAGS)" -tags "with_quic with_utls with_wireguard with_gvisor with_clash_api" -o micloud-node ./cmd/micloud-node
 	go build -ldflags "$(LDFLAGS)" -o xbctl ./cmd/xbctl
 
 # Build for Linux amd64
 build-linux:
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -tags "with_quic with_utls with_wireguard with_gvisor with_acme with_clash_api" -o xboard-node-linux-amd64 ./cmd/xboard-node
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -tags "with_quic with_utls with_wireguard with_gvisor with_acme with_clash_api" -o micloud-node-linux-amd64 ./cmd/micloud-node
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o xbctl-linux-amd64 ./cmd/xbctl
 
 # Build for Linux arm64
 build-linux-arm64:
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -tags "with_quic with_utls with_wireguard with_gvisor with_acme with_clash_api" -o xboard-node-linux-arm64 ./cmd/xboard-node
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -tags "with_quic with_utls with_wireguard with_gvisor with_acme with_clash_api" -o micloud-node-linux-arm64 ./cmd/micloud-node
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o xbctl-linux-arm64 ./cmd/xbctl
 
 # Build all platforms
@@ -28,14 +28,15 @@ test:
 
 # Clean build artifacts
 clean:
-	rm -f xboard-node xbctl xboard-node-linux-* xbctl-linux-*
+	rm -f xboard-node-linux-* micloud-node xbctl micloud-node-linux-* xbctl-linux-*
 
-# Install to system (single node, legacy compat)
+# Keep existing single-node installation paths on upgrades.
+INSTALL_NAME := $(shell if [ -f /etc/systemd/system/micloud-node.service ]; then echo micloud-node; elif [ -f /etc/systemd/system/xboard-node.service ] || { [ ! -f /etc/micloud-node/config.yml ] && [ -f /etc/xboard-node/config.yml ]; }; then echo xboard-node; else echo micloud-node; fi)
 install: build
-	sudo cp xboard-node /usr/local/bin/
+	sudo cp micloud-node /usr/local/bin/$(INSTALL_NAME)
 	sudo cp xbctl /usr/local/bin/
-	sudo mkdir -p /etc/xboard-node
-	@if [ ! -f /etc/xboard-node/config.yml ]; then \
-		sudo cp config.yml.example /etc/xboard-node/config.yml; \
-		echo "Config copied to /etc/xboard-node/config.yml - please edit it"; \
+	sudo mkdir -p /etc/$(INSTALL_NAME)
+	@if [ ! -f /etc/$(INSTALL_NAME)/config.yml ]; then \
+		sudo cp config.yml.example /etc/$(INSTALL_NAME)/config.yml; \
+		echo "Config copied to /etc/$(INSTALL_NAME)/config.yml - please edit it"; \
 	fi

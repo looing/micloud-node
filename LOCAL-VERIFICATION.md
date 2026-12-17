@@ -15,7 +15,7 @@
 在 PowerShell 中执行下列命令。当前电脑禁止直接运行脚本，RemoteSigned 只作用于该次 PowerShell 进程。脚本退出时恢复环境变量。GCC、临时文件和编译缓存默认位于 E:\software\WinLibs-16.2.0，依赖使用本地 Go 模块缓存，脚本不安装软件。
 
 ```powershell
-Set-Location E:\project\Xboard-Node
+Set-Location E:\project\miCloud-Node
 git status --short
 git diff --check
 git diff -- internal/kernel internal/service internal/tracker internal/limiter

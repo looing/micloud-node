@@ -14,10 +14,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/machine"
-	"github.com/cedar2025/xboard-node/internal/nlog"
-	"github.com/cedar2025/xboard-node/internal/service"
+	"github.com/looing/micloud-node/internal/config"
+	"github.com/looing/micloud-node/internal/machine"
+	"github.com/looing/micloud-node/internal/nlog"
+	"github.com/looing/micloud-node/internal/service"
 )
 
 var (
@@ -31,7 +31,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("xboard-node %s (built %s)\n", version, buildTime)
+		fmt.Printf("miCloud Node %s (built %s)\n", version, buildTime)
 		os.Exit(0)
 	}
 

@@ -12,8 +12,8 @@ import (
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/service"
 
-	"github.com/cedar2025/xboard-node/internal/kernel"
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/looing/micloud-node/internal/kernel"
+	"github.com/looing/micloud-node/internal/model"
 )
 
 // captureInbound is a minimal UpdatableInbound[T] fake that records the last

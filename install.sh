@@ -8,14 +8,18 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-APP_NAME="xboard-node"
-INSTALL_ROOT="/etc/xboard-node"
+APP_NAME="micloud-node"
+if [[ ! -f /etc/systemd/system/micloud-node.service ]] &&
+   [[ -f /etc/systemd/system/xboard-node.service || ( ! -f /etc/micloud-node/config.yml && -f /etc/xboard-node/config.yml ) ]]; then
+    APP_NAME="xboard-node"
+fi
+INSTALL_ROOT="/etc/${APP_NAME}"
 BACKUP_DIR="${INSTALL_ROOT}/backups"
 INSTALL_META="${INSTALL_ROOT}/install-meta.json"
 CONFIG_FILE="${INSTALL_ROOT}/config.yml"
 CREDENTIALS_FILE="${INSTALL_ROOT}/credentials.env"
-BINARY_PATH="/usr/local/bin/xboard-node"
-SERVICE_NAME="xboard-node.service"
+BINARY_PATH="/usr/local/bin/$APP_NAME"
+SERVICE_NAME="$APP_NAME.service"
 SERVICE_PATH="/etc/systemd/system/${SERVICE_NAME}"
 CLI_PATH="/usr/local/bin/xbctl"
 INSTALLER_COPY_PATH="${INSTALL_ROOT}/install.sh"
@@ -27,7 +31,7 @@ DEFAULT_ACTION="install"
 DEFAULT_RELEASE_VERSION="latest"
 DEFAULT_LOG_LEVEL="info"
 DEFAULT_KERNEL_LOG_LEVEL="warn"
-DEFAULT_DOWNLOAD_BASE="https://github.com/looing/xboard-node/releases"
+DEFAULT_DOWNLOAD_BASE="https://github.com/looing/micloud-node/releases"
 
 ACTION="${DEFAULT_ACTION}"
 MODE=""
@@ -160,7 +164,7 @@ trap cleanup_tmp EXIT
 usage() {
     cat <<'HELP'
 
-  xboard-node Installer
+  miCloud Node Installer
 
   ACTIONS:
     install      Install or reconcile the configured deployment (default)
@@ -175,6 +179,7 @@ usage() {
 
   REQUIRED FOR NODE MODE:
     --panel, -a      Panel URL
+    --token-stdin    Read the token from one line on stdin
     --token, -t      Panel server token
     --node-id, -n    Node ID
 
@@ -187,13 +192,13 @@ usage() {
     --node-type, -T     Explicit node type for node mode
     --kernel, -k        singbox or xray (default: singbox)
     --version           Release version or latest (default: latest)
-    --binary            Use a local xboard-node binary path instead of downloading
+    --binary            Use a local miCloud Node binary path instead of downloading
     --xbctl-binary      Use a local xbctl binary path instead of downloading
     --health-port       Local health port (default: 65530, use 0 to disable)
     --gomemlimit        Runtime GOMEMLIMIT value, e.g. 256MiB
     --gogc              Runtime GOGC value, e.g. 50
     --force-reconfigure Overwrite an existing install even if mode/target changed
-    --purge             With uninstall, delete /etc/xboard-node too
+    --purge             With uninstall, delete the detected installation directory too
     --yes, -y           Non-interactive confirmation for destructive operations
 
   EXAMPLES:
@@ -220,6 +225,10 @@ parse_args() {
             --panel|-a|--api)
                 PANEL_URL="$2"
                 shift 2
+                ;;
+            --token-stdin)
+                IFS= read -r TOKEN || { log_error "Missing token on stdin"; exit 1; }
+                shift
                 ;;
             --token|-t)
                 TOKEN="$2"
@@ -469,6 +478,14 @@ select_binary_source() {
         echo "$BINARY_SOURCE"
         return
     fi
+    if [ -f "./micloud-node" ]; then
+        echo "./micloud-node"
+        return
+    fi
+    if [ -f "./micloud-node-linux-${ARCH}" ]; then
+        echo "./micloud-node-linux-${ARCH}"
+        return
+    fi
     if [ -f "./xboard-node" ]; then
         echo "./xboard-node"
         return
@@ -497,7 +514,7 @@ stage_binary() {
         log_step "Using local binary: ${local_src}"
         cp "$local_src" "$staged"
     else
-        resolve_download_url "xboard-node-linux-${ARCH}"
+        resolve_download_url "micloud-node-linux-${ARCH}"
         log_step "Downloading binary: ${DOWNLOAD_URL}"
         if ! curl -fsSL "$DOWNLOAD_URL" -o "$staged"; then
             log_error "Failed to download binary from ${DOWNLOAD_URL}"
@@ -550,7 +567,7 @@ render_config() {
         --panel-url "$PANEL_URL"
         --kernel "${KERNEL_TYPE:-singbox}"
         --health-port "${HEALTH_PORT:-0}"
-        --token "$TOKEN"
+        --token-stdin
         --version "$RELEASE_VERSION"
         --output "$TMP_DIR/config.yml"
         --credentials-out "$TMP_DIR/credentials.env"
@@ -579,20 +596,24 @@ render_config() {
     fi
 
     local output
-    output=$("$TMP_DIR/xbctl" "${init_args[@]}") || {
+    output=$("$TMP_DIR/xbctl" "${init_args[@]}" <<< "$TOKEN") || {
         log_error "xbctl config init failed"
         exit 1
     }
 
     INSTANCE_ID=$(echo "$output" | grep '^INSTANCE_ID=' | cut -d= -f2-)
+    if [ ! -s "$TMP_DIR/credentials.env" ]; then
+        log_error "Missing credentials. Use an xbctl version that supports --token-stdin."
+        exit 1
+    fi
     chmod 600 "$TMP_DIR/credentials.env"
 }
 
 render_service() {
     cat >"$TMP_DIR/${SERVICE_NAME}" <<EOF_UNIT
 [Unit]
-Description=Xboard Node Backend
-Documentation=https://github.com/looing/xboard-node
+Description=miCloud Node
+Documentation=https://github.com/looing/micloud-node
 After=network-online.target
 Wants=network-online.target
 
@@ -789,7 +810,7 @@ perform_uninstall() {
 perform_status() {
     detect_current_state
     echo
-    echo -e "${BOLD}xboard-node install status${NC}"
+    echo -e "${BOLD}miCloud Node install status${NC}"
     echo "  state:   ${CURRENT_STATE}"
     if [ -f "$INSTALL_META" ]; then
         echo "  meta:    ${INSTALL_META}"

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/looing/micloud-node/internal/model"
 )
 
 var soakDuration = flag.Duration("soak-duration", time.Minute, "load duration per kernel")

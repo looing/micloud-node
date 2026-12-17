@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/looing/micloud-node/internal/installation"
 )
 
 type agentJob struct {
@@ -58,9 +60,9 @@ func (o *Orchestrator) executeJob(parent context.Context, action, token string) 
 		sort.Ints(stopped)
 		return fmt.Sprintf("Agent %s\n运行中的节点 ID：%v\n已退出的节点 ID：%v", o.Version, running, stopped), true
 	case "logs":
-		cmd = exec.CommandContext(ctx, "journalctl", "-u", "xboard-node.service", "-n", "60", "--no-pager", "--output=short-iso")
+		cmd = exec.CommandContext(ctx, "journalctl", "-u", installation.Name()+".service", "-n", "60", "--no-pager", "--output=short-iso")
 	case "restart":
-		cmd = exec.CommandContext(ctx, "systemd-run", "--on-active=15s", "--collect", "/usr/bin/systemctl", "restart", "xboard-node.service")
+		cmd = exec.CommandContext(ctx, "systemd-run", "--on-active=15s", "--collect", "/usr/bin/systemctl", "restart", installation.Name()+".service")
 	case "upgrade":
 		cmd = exec.CommandContext(ctx, "systemd-run", "--on-active=15s", "--collect", "/usr/local/bin/xbctl", "upgrade")
 	default:

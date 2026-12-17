@@ -4,7 +4,7 @@ import (
 	"path/filepath"
 	"strconv"
 
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/looing/micloud-node/internal/model"
 )
 
 func applyGroupRoutes(cfg M, n *model.NodeSpec, users []model.UserSpec, dir string) {

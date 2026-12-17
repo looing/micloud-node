@@ -2,7 +2,7 @@ package machine
 
 import (
 	"context"
-	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/looing/micloud-node/internal/config"
 	"github.com/gorilla/websocket"
 	"net/http"
 	"net/http/httptest"

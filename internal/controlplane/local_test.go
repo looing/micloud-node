@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/looing/micloud-node/internal/config"
 )
 
 func TestLocalControlPlaneInitial(t *testing.T) {

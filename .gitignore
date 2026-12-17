@@ -1,4 +1,8 @@
 # Binaries
+/micloud-node
+/micloud-node-linux-*
+/xbctl
+/xbctl-linux-*
 /xboard-node
 /xboard-node-linux-*
 *.exe

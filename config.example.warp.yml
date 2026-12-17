@@ -1,6 +1,6 @@
-# Xboard-Node 完整样例：单节点 + WARP 出站 + 路由
+# miCloud Node 完整样例：单节点 + WARP 出站 + 路由
 #
-# 可直接加载：  xboard-node -c config.example.warp.yml
+# 可直接加载：  micloud-node -c config.example.warp.yml
 # 正式使用前请替换：
 #   - panel.url / panel.token / panel.node_id
 #   - kernel.custom_outbound[0].settings.private_key（当前为占位值）
@@ -15,15 +15,15 @@ panel:
 
 log:
   level: "info"          # debug / info / warn / error
-  output: "stdout"       # 或文件路径，如 /var/log/xboard-node.log
+  output: "stdout"       # 或文件路径，如 /var/log/micloud-node.log
 
 # 单节点模式：顶层 kernel 段直接对该节点生效。
 # 同一份 custom_outbound / custom_route 写法在 singbox 与 xray 内核下均可使用。
 kernel:
   type: "singbox"        # singbox（默认）或 xray
   log_level: "warn"
-  # config_dir: "/etc/xboard-node"    # 默认取配置文件所在目录
-  # geo_data_dir: "/etc/xboard-node"  # 默认同 config_dir
+  # config_dir: "/etc/micloud-node"    # 默认取配置文件所在目录
+  # geo_data_dir: "/etc/micloud-node"  # 默认同 config_dir
 
   # ── 出口：统一写法（带 settings 对象），生成时自动翻译为对应内核格式 ──
   custom_outbound:

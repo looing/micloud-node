@@ -34,7 +34,7 @@
 用 PowerShell 打开仓库。默认工具目录 E:\software\WinLibs-16.2.0。依赖使用本地 Go 模块缓存，临时文件和编译缓存放在工具目录。RemoteSigned 仅在当前子进程生效。每个命令执行完可用 $LASTEXITCODE 确认是否为 0。
 
 ```powershell
-Set-Location E:\project\Xboard-Node
+Set-Location E:\project\miCloud-Node
 git status --short
 git diff --check
 git diff -- internal/kernel internal/tracker internal/panel internal/service go.mod

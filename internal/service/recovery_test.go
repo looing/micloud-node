@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/controlplane"
-	"github.com/cedar2025/xboard-node/internal/tracker"
+	"github.com/looing/micloud-node/internal/config"
+	"github.com/looing/micloud-node/internal/controlplane"
+	"github.com/looing/micloud-node/internal/tracker"
 )
 
 func waitIdle(t *testing.T, active *atomic.Bool) {

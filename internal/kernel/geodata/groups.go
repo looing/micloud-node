@@ -93,7 +93,7 @@ func storeFile(path string, data []byte) error {
 		return closeErr
 	}
 	if !managed(path) {
-		if err := os.WriteFile(path+".xboard", []byte("Managed by Xboard-Node. Remove this marker to pin the file.\n"), 0600); err != nil {
+		if err := os.WriteFile(path+".xboard", []byte("Managed by miCloud Node. Remove this marker to pin the file.\n"), 0600); err != nil {
 			return err
 		}
 	}

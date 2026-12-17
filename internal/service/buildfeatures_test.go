@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/kernel/singbox"
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/looing/micloud-node/internal/config"
+	"github.com/looing/micloud-node/internal/kernel/singbox"
+	"github.com/looing/micloud-node/internal/model"
 )
 
 func TestValidateKernelBuildFeatures_WireGuardWithoutTag(t *testing.T) {
