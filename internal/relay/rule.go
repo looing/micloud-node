@@ -21,15 +21,21 @@ import (
 )
 
 type Rule struct {
-	ID          int    `json:"id"`
-	TargetID    int    `json:"target_id"`
-	Role        string `json:"role"`
-	Listen      int    `json:"listen"`
-	Destination string `json:"destination"`
-	Version     string `json:"version"`
-	Seed        string `json:"seed"`
-	Certificate string `json:"certificate"`
-	Peer        string `json:"peer"`
+	Plain         bool   `json:"plain,omitempty"`
+	MaxActive     int    `json:"max_active,omitempty"`
+	MaxHandshakes int    `json:"max_handshakes,omitempty"`
+	Pool          int    `json:"pool,omitempty"`
+	Lanes         int    `json:"lanes,omitempty"`
+	AuthKey       string `json:"auth_key,omitempty"`
+	ID            int    `json:"id"`
+	TargetID      int    `json:"target_id"`
+	Role          string `json:"role"`
+	Listen        int    `json:"listen"`
+	Destination   string `json:"destination"`
+	Version       string `json:"version"`
+	Seed          string `json:"seed"`
+	Certificate   string `json:"certificate"`
+	Peer          string `json:"peer"`
 }
 
 func (r Rule) tlsConfig() (*tls.Config, error) {
@@ -42,6 +48,16 @@ func (r Rule) tlsConfig() (*tls.Config, error) {
 		return nil, errors.New("invalid relay destination")
 	}
 	decode := base64.StdEncoding.DecodeString
+	if r.Plain {
+		k, e := decode(r.AuthKey)
+		if e != nil || len(k) != 32 || r.Seed != "" || r.Certificate != "" || r.Peer != "" {
+			return nil, errors.New("invalid plain relay key")
+		}
+		return nil, nil
+	}
+	if r.AuthKey != "" {
+		return nil, errors.New("unexpected key in TLS mode")
+	}
 	seed, err := decode(r.Seed)
 	if err != nil || len(seed) != ed25519.SeedSize {
 		return nil, errors.New("invalid relay identity")
@@ -155,6 +171,12 @@ func (m *Manager) closeLocked() {
 }
 
 type route struct {
+	idle       chan idleTunnel
+	refill     chan struct{}
+	reserved   chan struct{}
+	authKey    []byte
+	links      sync.Map
+	stats      counters
 	rule       Rule
 	tls        *tls.Config
 	ctx        context.Context
@@ -171,6 +193,16 @@ type route struct {
 }
 
 func start(parent context.Context, r Rule, report func(Report) error) (*route, error) {
+	active, hs := r.MaxActive, r.MaxHandshakes
+	if active == 0 {
+		active = 4096
+	}
+	if hs == 0 {
+		hs = 128
+	}
+	if active < 16 || active > 65536 || hs < 1 || hs > min(1024, active) || r.Pool < 0 || r.Pool > min(64, active/4) || r.Lanes < 0 || r.Lanes > 8 {
+		return nil, errors.New("invalid relay limits")
+	}
 	cfg, err := r.tlsConfig()
 	if err != nil {
 		return nil, err
@@ -183,9 +215,15 @@ func start(parent context.Context, r Rule, report func(Report) error) (*route, e
 	ctx, cancel := context.WithCancel(parent)
 	rt := &route{
 		rule: r, tls: cfg, ctx: ctx, cancel: cancel, tcp: tcp, done: make(chan struct{}),
-		active: make(chan struct{}, 4096), handshakes: make(chan struct{}, 128),
+		active: make(chan struct{}, active), handshakes: make(chan struct{}, hs),
 	}
+	rt.authKey, _ = base64.StdEncoding.DecodeString(r.AuthKey)
 	rt.meter.entryID = r.ID
+	rt.reserved = make(chan struct{}, r.Pool)
+	if r.Role == "entry" && r.Pool > 0 {
+		rt.idle = make(chan idleTunnel, r.Pool)
+		rt.refill = make(chan struct{}, 1)
+	}
 	if err = rt.startUDP(cfg, addr); err != nil {
 		cancel()
 		tcp.Close()
@@ -193,6 +231,9 @@ func start(parent context.Context, r Rule, report func(Report) error) (*route, e
 	}
 	if r.Role == "entry" {
 		rt.wg.Go(rt.probe)
+		if rt.idle != nil {
+			rt.wg.Go(rt.fillPool)
+		}
 	}
 	rt.wg.Go(rt.accept)
 	go func() {

@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"io"
 	"math/big"
+	mathrand "math/rand/v2"
 	"net"
 	"strconv"
 	"strings"
@@ -27,8 +28,13 @@ import (
 func dualListener(t *testing.T) net.Listener {
 	t.Helper()
 	for i := 0; i < 256; i++ {
-		l := localListener(t)
-		u, err := net.ListenUDP("udp", &net.UDPAddr{Port: l.Addr().(*net.TCPAddr).Port})
+		// Windows may reserve hundreds of consecutive dynamic UDP ports.
+		port := 10000 + mathrand.IntN(38000)
+		l, e := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		if e != nil {
+			continue
+		}
+		u, err := net.ListenUDP("udp", &net.UDPAddr{Port: port})
 		if err == nil {
 			u.Close()
 			return l
@@ -72,6 +78,15 @@ func testManagedRelayKernels(t *testing.T) {
 		m := relay.New(func(r relay.Report) error { samples <- r; return nil })
 		defer m.Close()
 		rules := append(testRoute(t, 11, addr), testRoute(t, 12, addr)...)
+		rules[0].Pool = 2
+		rules[1].Pool = 2
+		// Exercise both transports against the same kernel and billing account.
+		key := rules[2].Seed
+		for i := 2; i < len(rules); i++ {
+			r := &rules[i]
+			r.Plain, r.AuthKey = true, key
+			r.Seed, r.Peer, r.Certificate = "", "", ""
+		}
 		m.Sync(t.Context(), rules)
 		_, rawPort, _ := net.SplitHostPort(addr)
 		direct, _ := strconv.Atoi(rawPort)
@@ -137,6 +152,10 @@ func testManagedRelayKernels(t *testing.T) {
 }
 
 func testManagedRelayUDP(t *testing.T) {
+	t.Run("encrypted", func(t *testing.T) { udpTransport(t, false) })
+	t.Run("plain", func(t *testing.T) { udpTransport(t, true) })
+}
+func udpTransport(t *testing.T, plain bool) {
 	echo, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -146,6 +165,20 @@ func testManagedRelayUDP(t *testing.T) {
 	m := relay.New(func(r relay.Report) error { sample = r; return nil })
 	defer m.Close()
 	rules := testRoute(t, 22, echo.LocalAddr().String())
+	for i := range rules {
+		rules[i].Lanes = 3
+	}
+	if plain {
+		key := rules[0].Seed
+		for i := range rules {
+			r := &rules[i]
+			r.Plain = true
+			r.AuthKey = key
+			r.Seed = ""
+			r.Peer = ""
+			r.Certificate = ""
+		}
+	}
 	m.Sync(t.Context(), rules)
 	d := net.Dialer{LocalAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2)}}
 	c, err := d.Dial("udp4", "127.0.0.1:"+strconv.Itoa(rules[1].Listen))

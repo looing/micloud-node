@@ -15,8 +15,7 @@ import (
 	"github.com/sagernet/quic-go"
 )
 
-// Each route has a single mutually authenticated QUIC connection. Only
-// unreliable DATAGRAM frames carry UDP, never a stream or a TCP fallback.
+// Both transports carry UDP as unreliable datagrams without stream fallback.
 // The source tuple identifies a client, never a user-selected destination.
 const (
 	udpHeader = 24 // IP (16), port (2), packet id (4), part index and count
@@ -31,7 +30,13 @@ func udpConfig() *quic.Config {
 
 func (rt *route) startUDP(cfg *tls.Config, addr string) error {
 	var err error
-	if rt.rule.Role == "landing" {
+	if rt.rule.Role == "landing" && rt.rule.Plain {
+		rt.udp, err = net.ListenUDP("udp", &net.UDPAddr{Port: rt.rule.Listen})
+		if err != nil {
+			return err
+		}
+		rt.wg.Go(rt.readPlain)
+	} else if rt.rule.Role == "landing" {
 		rt.listener, err = quic.ListenAddr(addr, cfg, udpConfig())
 		if err != nil {
 			return err
@@ -47,10 +52,20 @@ func (rt *route) startUDP(cfg *tls.Config, addr string) error {
 	return nil
 }
 
+var udpBuffers = sync.Pool{New: func() any { return new([maxPacket]byte) }}
+
+var fragmentBuffers = sync.Pool{New: func() any { return new(fragments) }}
+
+func (f *fragments) release() {
+	*f = fragments{}
+	fragmentBuffers.Put(f)
+}
+
 type fragments struct {
 	started  time.Time
 	source   netip.AddrPort
-	parts    [][]byte
+	parts    [maxParts][]byte
+	count    int
 	received int
 	size     int
 }
@@ -84,20 +99,25 @@ func (r reassembly) decode(b []byte, now time.Time) (netip.AddrPort, []byte, boo
 			for k, old := range r {
 				if now.Sub(old.started) > 2*time.Second {
 					delete(r, k)
+					old.release()
 				}
 			}
 			if len(r) >= 128 {
 				return none, nil, false
 			}
 		}
-		f = &fragments{started: now, source: source, parts: make([][]byte, count)}
+		f = fragmentBuffers.Get().(*fragments)
+		f.started = now
+		f.source = source
+		f.count = count
 		r[key] = f
 	}
-	if f.source != source || len(f.parts) != count || f.parts[index] != nil {
+	if f.source != source || f.count != count || f.parts[index] != nil {
 		return none, nil, false
 	}
 	if now.Sub(f.started) > 2*time.Second || f.size+len(part) > maxPacket {
 		delete(r, key)
+		f.release()
 		return none, nil, false
 	}
 	f.parts[index] = part
@@ -107,34 +127,53 @@ func (r reassembly) decode(b []byte, now time.Time) (netip.AddrPort, []byte, boo
 		return none, nil, false
 	}
 	delete(r, key)
-	out := make([]byte, 0, f.size)
-	for _, chunk := range f.parts {
+	storage := udpBuffers.Get().(*[maxPacket]byte)
+	out := storage[:0]
+	for _, chunk := range f.parts[:count] {
 		out = append(out, chunk...)
 	}
+	f.release()
 	return source, out, true
 }
 
 type datagrams struct {
-	conn *quic.Conn
-	seq  atomic.Uint32
+	conn    packetLink
+	seq     atomic.Uint32
+	budget  atomic.Int64
+	retryAt atomic.Int64
 }
 
 func (d *datagrams) send(source netip.AddrPort, data []byte) error {
 	if len(data) > maxPacket {
 		return errors.New("invalid datagram length")
 	}
-	buf := make([]byte, udpHeader+min(1500, len(data)))
+	storage := wireBuffers.Get().(*[1600]byte)
+	defer wireBuffers.Put(storage)
+	buf := storage[:udpHeader+min(1500, len(data))]
+	buf[22] = 0
 	ip := source.Addr().As16()
 	copy(buf, ip[:])
 	binary.BigEndian.PutUint16(buf[16:], source.Port())
 	binary.BigEndian.PutUint32(buf[18:], d.seq.Add(1))
-	if len(data) <= 1500 {
+	// Remember a QUIC path's actual limit briefly. Never shrink the
+	// on-wire fragment size, which older peers also use for reassembly.
+	limit := 1500
+	if _, plain := d.conn.(*plainLink); plain {
+		limit = udpPiece
+	} else if budget := d.budget.Load(); budget > 0 && len(data) > int(budget) && time.Now().Unix() < d.retryAt.Load() {
+		limit = int(budget)
+	}
+	if len(data) <= limit {
 		buf[23] = 1
 		copy(buf[udpHeader:], data)
 		err := d.conn.SendDatagram(buf)
 		var large *quic.DatagramTooLargeError
-		if !errors.As(err, &large) || len(data) <= udpPiece {
+		if err == nil || (!errors.Is(err, errPacketSize) && !errors.As(err, &large)) || len(data) <= udpPiece {
 			return err
+		}
+		if large != nil {
+			d.budget.Store(max(int64(udpPiece), int64(large.MaxDatagramPayloadSize)-udpHeader))
+			d.retryAt.Store(time.Now().Unix() + 10)
 		}
 	}
 	buf[23] = byte((len(data) + udpPiece - 1) / udpPiece)
@@ -151,6 +190,11 @@ func (d *datagrams) send(source netip.AddrPort, data []byte) error {
 }
 func (d *datagrams) receive(ctx context.Context, handle func(netip.AddrPort, []byte)) {
 	partial := make(reassembly)
+	defer func() {
+		for _, f := range partial {
+			f.release()
+		}
+	}()
 	for {
 		b, err := d.conn.ReceiveDatagram(ctx)
 		if err != nil {
@@ -158,21 +202,35 @@ func (d *datagrams) receive(ctx context.Context, handle func(netip.AddrPort, []b
 		}
 		if addr, data, ok := partial.decode(b, time.Now()); ok {
 			handle(addr, data)
+			if b[23] > 1 {
+				udpBuffers.Put((*[maxPacket]byte)(data[:maxPacket]))
+			}
 		}
 	}
 }
 
-func (rt *route) entryUDP() {
+func (rt *route) runLane(lane <-chan udpJob) {
 	for rt.ctx.Err() == nil {
-		ctx, cancel := context.WithTimeout(rt.ctx, handshakeTimeout)
-		conn, err := quic.DialAddr(ctx, rt.rule.Destination, rt.tls, udpConfig())
-		cancel()
-		if err == nil {
-			if conn.ConnectionState().SupportsDatagrams.Remote {
-				rt.forwardUDP(conn)
-			} else {
-				err = errors.New("peer does not support QUIC datagrams")
+		var conn packetLink
+		var err error
+		if rt.rule.Plain {
+			conn, err = rt.dialPlainLink()
+		} else {
+			ctx, cancel := context.WithTimeout(rt.ctx, handshakeTimeout)
+			q, e := quic.DialAddr(ctx, rt.rule.Destination, rt.tls, udpConfig())
+			cancel()
+			err = e
+			if e == nil {
+				if q.ConnectionState().SupportsDatagrams.Remote {
+					conn = q
+				} else {
+					q.CloseWithError(0, "")
+					err = errors.New("peer does not support QUIC datagrams")
+				}
 			}
+		}
+		if err == nil {
+			rt.forwardUDP(conn, lane)
 			conn.CloseWithError(0, "")
 		}
 		if rt.ctx.Err() != nil {
@@ -187,7 +245,7 @@ func (rt *route) entryUDP() {
 	}
 }
 
-func (rt *route) forwardUDP(c *quic.Conn) {
+func (rt *route) forwardUDP(c packetLink, lane <-chan udpJob) {
 	detach := context.AfterFunc(rt.ctx, func() { c.CloseWithError(0, "") })
 	defer detach()
 	d := &datagrams{conn: c}
@@ -197,6 +255,7 @@ func (rt *route) forwardUDP(c *quic.Conn) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer c.CloseWithError(0, "")
 		d.receive(rt.ctx, func(a netip.AddrPort, b []byte) {
 			mu.Lock()
 			last, ok := allowed[a]
@@ -212,21 +271,8 @@ func (rt *route) forwardUDP(c *quic.Conn) {
 		})
 	}()
 	defer func() { c.CloseWithError(0, ""); <-done }()
-	buf := make([]byte, maxPacket)
 	expires := time.Now().Add(15 * time.Second)
-	for rt.ctx.Err() == nil && c.Context().Err() == nil {
-		rt.udp.SetReadDeadline(time.Now().Add(time.Second))
-		n, src, err := rt.udp.ReadFromUDPAddrPort(buf)
-		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				continue
-			}
-			if rt.ctx.Err() == nil {
-				rt.cancel()
-			}
-			return
-		}
-		src = netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
+	rt.sendLane(c, lane, func(src netip.AddrPort, data []byte) error {
 		now := time.Now()
 		mu.Lock()
 		if now.After(expires) {
@@ -237,16 +283,19 @@ func (rt *route) forwardUDP(c *quic.Conn) {
 			}
 			expires = now.Add(15 * time.Second)
 		}
-		if _, known := allowed[src]; !known && len(allowed) >= 4096 {
+		if _, known := allowed[src]; !known && len(allowed) >= cap(rt.active) {
 			mu.Unlock()
-			continue
+			rt.stats.dropped.Add(1)
+			return nil
 		}
 		allowed[src] = now
 		mu.Unlock()
-		if d.send(src, buf[:n]) != nil {
-			return
+		err := d.send(src, data)
+		if err != nil {
+			rt.stats.dropped.Add(1)
 		}
-	}
+		return err
+	})
 }
 
 func (rt *route) acceptUDP() {
@@ -263,7 +312,7 @@ func (rt *route) acceptUDP() {
 		rt.wg.Go(func() { rt.landingUDP(c) })
 	}
 }
-func (rt *route) landingUDP(c *quic.Conn) {
+func (rt *route) landingUDP(c packetLink) {
 	ctx, cancel := context.WithCancel(c.Context())
 	detach := context.AfterFunc(rt.ctx, cancel)
 	var writers sync.WaitGroup
@@ -283,6 +332,7 @@ func (rt *route) landingUDP(c *quic.Conn) {
 			select {
 			case rt.active <- struct{}{}:
 			default:
+				rt.stats.dropped.Add(1)
 				mu.Unlock()
 				return
 			}
@@ -292,6 +342,7 @@ func (rt *route) landingUDP(c *quic.Conn) {
 				mu.Unlock()
 				return
 			}
+			rt.stats.udp.Add(1)
 			local = &association{conn, f}
 			sessions[a] = local
 			conn.SetDeadline(time.Now().Add(udpTimeout))
@@ -301,12 +352,15 @@ func (rt *route) landingUDP(c *quic.Conn) {
 					unhook()
 					mu.Lock()
 					delete(sessions, a)
+					rt.stats.udp.Add(-1)
 					mu.Unlock()
 					f.finish()
 					conn.Close()
 					<-rt.active
 				}()
-				buf := make([]byte, maxPacket)
+				storage := udpBuffers.Get().(*[maxPacket]byte)
+				defer udpBuffers.Put(storage)
+				buf := storage[:]
 				for {
 					n, e := conn.Read(buf)
 					if e != nil {
@@ -314,6 +368,7 @@ func (rt *route) landingUDP(c *quic.Conn) {
 					}
 					conn.SetDeadline(time.Now().Add(udpTimeout))
 					if d.send(a, buf[:n]) != nil {
+						rt.stats.dropped.Add(1)
 						return
 					}
 					f.down.Add(int64(n))
@@ -323,6 +378,8 @@ func (rt *route) landingUDP(c *quic.Conn) {
 		local.conn.SetDeadline(time.Now().Add(udpTimeout))
 		if n, err := local.conn.Write(b); err == nil {
 			local.flow.up.Add(int64(n))
+		} else {
+			rt.stats.dropped.Add(1)
 		}
 		mu.Unlock()
 	})

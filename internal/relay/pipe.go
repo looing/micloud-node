@@ -32,8 +32,24 @@ func (rt *route) dial(kind byte, source netip.Addr) (net.Conn, error) {
 	}
 	ctx, cancel := context.WithTimeout(rt.ctx, handshakeTimeout)
 	defer cancel()
-	d := tls.Dialer{Config: rt.tls}
-	c, err := d.DialContext(ctx, "tcp", rt.rule.Destination)
+	var c net.Conn
+	var err error
+	if rt.rule.Plain {
+		raw, e := (&net.Dialer{}).DialContext(ctx, "tcp", rt.rule.Destination)
+		if e != nil {
+			return nil, e
+		}
+		raw.SetDeadline(time.Now().Add(handshakeTimeout))
+		stop := context.AfterFunc(ctx, func() { raw.Close() })
+		c, err = authenticate(raw, rt.authKey, false)
+		stop()
+		if err != nil {
+			raw.Close()
+		}
+	} else {
+		d := tls.Dialer{Config: rt.tls}
+		c, err = d.DialContext(ctx, "tcp", rt.rule.Destination)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -90,6 +106,7 @@ func (rt *route) accept() {
 		select {
 		case rt.active <- struct{}{}:
 		default:
+			rt.stats.failed.Add(1)
 			raw.Close()
 			continue
 		}
@@ -103,7 +120,7 @@ func (rt *route) accept() {
 				return
 			}
 			source := raw.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
-			tunnel, err := rt.dial(stream, source)
+			tunnel, err := rt.streamConn(source)
 			if err != nil {
 				return
 			}
@@ -114,16 +131,27 @@ func (rt *route) accept() {
 }
 
 func (rt *route) land(raw net.Conn) {
-	tunnel := tls.Server(raw, rt.tls)
-	tunnel.SetDeadline(time.Now().Add(handshakeTimeout))
+	started := time.Now()
+	raw.SetDeadline(time.Now().Add(handshakeTimeout))
 	select {
 	case rt.handshakes <- struct{}{}:
 	default:
+		rt.stats.failed.Add(1)
 		return
 	}
 	var h [17]byte
-	_, err := io.ReadFull(tunnel, h[:])
+	var tunnel net.Conn
+	var err error
+	if rt.rule.Plain {
+		tunnel, err = authenticate(raw, rt.authKey, true)
+	} else {
+		tunnel = tls.Server(raw, rt.tls)
+	}
+	if err == nil {
+		_, err = io.ReadFull(tunnel, h[:])
+	}
 	<-rt.handshakes
+	rt.stats.handshake(started, err == nil)
 	if err != nil {
 		return
 	}
@@ -131,6 +159,16 @@ func (rt *route) land(raw net.Conn) {
 	if h[0] == probe {
 		tunnel.Write([]byte{1})
 		return
+	}
+	if h[0] == udpControl && rt.rule.Plain {
+		rt.acceptPlainLink(tunnel.(*authConn))
+		return
+	}
+	if h[0] == reserve && rt.rule.Pool > 0 {
+		if !rt.activate(tunnel, h[1:]) {
+			return
+		}
+		h[0] = stream
 	}
 	if h[0] != stream {
 		return
@@ -142,12 +180,15 @@ func (rt *route) land(raw net.Conn) {
 	tunnel.SetDeadline(time.Time{})
 	local, flow, err := rt.meter.connect(rt.ctx, "tcp4", rt.rule.Destination, ip)
 	if err != nil {
+		rt.stats.failed.Add(1)
 		return
 	}
 	defer local.Close()
 	unhook := context.AfterFunc(rt.ctx, func() { local.Close() })
 	defer unhook()
 	defer flow.finish()
+	rt.stats.tcp.Add(1)
+	defer rt.stats.tcp.Add(-1)
 	bridge(tunnel, local, flow)
 }
 
@@ -161,7 +202,9 @@ func bridge(a, b net.Conn, f *flow) {
 	}
 	done := make(chan struct{}, 2)
 	copySide := func(dst, src net.Conn, total *atomic.Int64) {
-		buf := make([]byte, 32*1024)
+		storage := streamBuffers.Get().(*[blockSize]byte)
+		defer streamBuffers.Put(storage)
+		buf := storage[:]
 		for {
 			n, err := src.Read(buf)
 			if n > 0 {

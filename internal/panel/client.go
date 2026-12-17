@@ -326,7 +326,7 @@ func (c *Client) ResetETags() {
 
 // GetMachineNodes fetches the list of active nodes bound to this machine.
 func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
-	resp, err := c.doRequest("POST", "/api/v2/server/machine/nodes?relay=1", nil, "")
+	resp, err := c.doRequest("POST", "/api/v2/server/machine/nodes?relay=1&transport=2", nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("get machine nodes: %w", err)
 	}
@@ -347,7 +347,7 @@ func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
 func (c *Client) ReportRelay(s relay.Report) error {
 	return c.postJSON("/api/v2/server/machine/relay", map[string]any{
 		"id": s.ID, "target_id": s.TargetID, "version": s.Version, "batch": s.Batch,
-		"online": s.Online, "healthy": s.Healthy, "traffic": s.Traffic,
+		"online": s.Online, "healthy": s.Healthy, "traffic": s.Traffic, "stats": s.Stats,
 	})
 }
 

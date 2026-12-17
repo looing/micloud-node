@@ -57,6 +57,9 @@ func (f *flow) Authenticate(uid int) {
 		return
 	}
 	id := int64(uid)
+	if f.user.Load() == id {
+		return
+	}
 	if !f.user.CompareAndSwap(0, id) && f.user.Load() != id {
 		f.user.Store(-1)
 	}
@@ -109,6 +112,9 @@ func (m *meter) connect(ctx context.Context, network, dest string, ip netip.Addr
 }
 func (f *flow) drain(out map[int][2]int64) int {
 	uid := max(0, int(f.user.Load()))
+	if f.up.Load() == 0 && f.down.Load() == 0 {
+		return uid
+	}
 	u, d := f.up.Swap(0), f.down.Swap(0)
 	if u != 0 || d != 0 {
 		p := out[uid]
@@ -128,7 +134,34 @@ func (f *flow) finish() {
 	delete(m.flows, f)
 }
 
+type Stats struct {
+	TCP         int64 `json:"tcp"`
+	UDP         int64 `json:"udp"`
+	Failed      int64 `json:"failed"`
+	Dropped     int64 `json:"dropped"`
+	HandshakeMS int64 `json:"handshake_ms"`
+	Handshakes  int64 `json:"handshakes"`
+}
+
+type counters struct {
+	tcp, udp, failed, dropped, handshakes, nanos atomic.Int64
+}
+
+func (s *counters) handshake(start time.Time, ok bool) {
+	if !ok {
+		s.failed.Add(1)
+		return
+	}
+	s.nanos.Add(time.Since(start).Nanoseconds())
+	s.handshakes.Add(1)
+}
+func (s *counters) snapshot() Stats {
+	n := s.handshakes.Load()
+	return Stats{TCP: s.tcp.Load(), UDP: s.udp.Load(), Failed: s.failed.Load(), Dropped: s.dropped.Load(), Handshakes: n, HandshakeMS: s.nanos.Load() / max(1, n) / int64(time.Millisecond)}
+}
+
 type Report struct {
+	Stats    Stats            `json:"stats"`
 	ID       int              `json:"id"`
 	TargetID int              `json:"target_id"`
 	Version  string           `json:"version"`
@@ -158,7 +191,7 @@ func (rt *route) sample() Report {
 	var b [16]byte
 	rand.Read(b[:])
 	data, online := rt.meter.snapshot()
-	return Report{rt.rule.ID, rt.rule.TargetID, rt.rule.Version, hex.EncodeToString(b[:]), online, time.Now().Unix()-rt.lastPeer.Load() < 90, data}
+	return Report{rt.stats.snapshot(), rt.rule.ID, rt.rule.TargetID, rt.rule.Version, hex.EncodeToString(b[:]), online, time.Now().Unix()-rt.lastPeer.Load() < 90, data}
 }
 func (rt *route) publish(send func(Report) error) {
 	ticker := time.NewTicker(time.Minute)
