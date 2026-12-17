@@ -52,6 +52,22 @@ func TestLocalFinalReport(t *testing.T) {
 				if e := exchange(c, make([]byte, 4095), time.Second); e != nil {
 					t.Fatal(e)
 				}
+				// Receiving the echo can race the kernel's post-write counter.
+				// Sample the complete first exchange before starting the HTTP test.
+				deadline := time.Now().Add(time.Second)
+				for {
+					snapshot, _, _, err := s.kernel.GetUserTraffic(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if snapshot[1] == [2]int64{4096, 4096} {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("incomplete first exchange: %v", snapshot)
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
 				s.trackAndEnforce(t.Context())
 				s.pushReportAsync()
 				select {

@@ -126,6 +126,7 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 
 	// Register before opening the new listener, once per new router.
 	nextTracker := newReplacementTracker(oldTracker)
+	nextTracker.relayPort = nodeConfig.ServerPort
 	nextTracker.SetUserMap(buildUserMap(users))
 	if s.speedLimitFunc != nil {
 		nextTracker.SetSpeedLimitFunc(s.speedLimitFunc)
@@ -769,7 +770,11 @@ func (s *SingBox) rebuildInboundsLocked(users []model.UserSpec) error {
 }
 
 // ─── Observability ──────────────────────────────────────────────────────────
-func (s *SingBox) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int, err error) {
+func (s *SingBox) GetUserTraffic(ctx context.Context) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int, err error) {
+	return s.GetRoutedTraffic(ctx, nil)
+}
+
+func (s *SingBox) GetRoutedTraffic(_ context.Context, via map[int]map[int][2]int64) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int, err error) {
 	s.mu.RLock()
 	ct := s.connTracker
 	var retired []*ConnTracker
@@ -780,7 +785,7 @@ func (s *SingBox) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, a
 	if ct == nil {
 		return nil, nil, 0, nil
 	}
-	traffic, aliveIPs, connCount = ct.GetUserTraffic()
+	traffic, aliveIPs, connCount = ct.getTraffic(via)
 	// Shared byte totals are already included in the current snapshot.
 	for _, old := range retired {
 		_, ips, n := old.GetUserTraffic()

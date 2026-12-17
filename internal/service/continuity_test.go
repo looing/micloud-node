@@ -57,7 +57,7 @@ func withKernels(t *testing.T, run func(*testing.T, *Service, string, int)) {
 func withLocalNode(t *testing.T, protocol string, cert kernel.TLSCert, respond func(net.Conn), run func(*testing.T, *Service, string, int)) {
 	for _, k := range []kernel.Kernel{xray.New(config.KernelConfig{Type: "xray"}), singbox.New(config.KernelConfig{Type: "singbox"})} {
 		t.Run(k.Name(), func(t *testing.T) {
-			echo := localListener(t)
+			echo := dualListener(t)
 			defer echo.Close()
 			go func() {
 				for {
@@ -69,10 +69,14 @@ func withLocalNode(t *testing.T, protocol string, cert kernel.TLSCert, respond f
 				}
 			}()
 			port := echo.Addr().(*net.TCPAddr).Port
-			slot := localListener(t)
+			slot := dualListener(t)
 			addr := slot.Addr().String()
 			nc := &model.NodeSpec{ListenIP: "127.0.0.1", ServerPort: slot.Addr().(*net.TCPAddr).Port, Protocol: protocol, Network: "tcp"}
 			slot.Close()
+			if protocol == "hysteria" {
+				nc.Version = 2
+				nc.Network = "udp"
+			}
 			if protocol == "vless-ws" {
 				nc.Protocol = "vless"
 				nc.Network = "ws"

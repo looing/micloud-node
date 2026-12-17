@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/looing/micloud-node/internal/relay"
 )
 
 // StringOrArray is a type that can unmarshal from either a JSON string or an array of strings.
@@ -71,6 +73,7 @@ type MachineNode struct {
 
 // MachineNodesResponse is the response from GET /api/v2/server/machine/nodes.
 type MachineNodesResponse struct {
+	Relays     []relay.Rule      `json:"relays"`
 	Nodes      []MachineNode     `json:"nodes"`
 	BaseConfig MachineBaseConfig `json:"base_config"`
 }

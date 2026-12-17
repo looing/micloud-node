@@ -47,6 +47,10 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	// a custom "direct" outbound at index 0 to match sing-box route.final.
 	outbounds = promoteDirectOutbound(outbounds)
 
+	// Hysteria obtains authentication via the transport's User() method.
+	// Xray's system CounterConnection masks that method. Keep the per-user
+	// counters on, but avoid wrapping this transport before authentication.
+	countInbound := nc.Protocol != "hysteria"
 	cfg := M{
 		"log": M{
 			"loglevel": xrayLogLevel(kcfg.LogLevel),
@@ -62,8 +66,8 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 				},
 			},
 			"system": M{
-				"statsInboundUplink":    true,
-				"statsInboundDownlink":  true,
+				"statsInboundUplink":    countInbound,
+				"statsInboundDownlink":  countInbound,
 				"statsOutboundUplink":   true,
 				"statsOutboundDownlink": true,
 			},

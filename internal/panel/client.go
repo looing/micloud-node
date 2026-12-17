@@ -3,6 +3,7 @@ package panel
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,9 +15,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-viper/mapstructure/v2"
 	"github.com/looing/micloud-node/internal/config"
 	"github.com/looing/micloud-node/internal/nlog"
-	"github.com/go-viper/mapstructure/v2"
+	"github.com/looing/micloud-node/internal/relay"
 )
 
 var (
@@ -106,8 +108,20 @@ func (c *Client) Handshake() (*HandshakeResponse, error) {
 func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online map[int]int,
 	metrics map[string]interface{},
 ) error {
+	return c.ReportBilling(traffic, alive, online, metrics, "", nil)
+}
+
+func (c *Client) ReportBilling(traffic map[int][2]int64, alive map[int][]string, online map[int]int,
+	metrics map[string]interface{}, batch string, via map[int]map[int][2]int64,
+) error {
 	payload := make(map[string]interface{})
 
+	if batch != "" {
+		payload["billing_batch"] = batch
+	}
+	if len(via) > 0 {
+		payload["via"] = via
+	}
 	if len(traffic) > 0 {
 		t := trafficMapPool.Get().(map[string][2]int64)
 		for uid, d := range traffic {
@@ -312,7 +326,7 @@ func (c *Client) ResetETags() {
 
 // GetMachineNodes fetches the list of active nodes bound to this machine.
 func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
-	resp, err := c.doRequest("POST", "/api/v2/server/machine/nodes", nil, "")
+	resp, err := c.doRequest("POST", "/api/v2/server/machine/nodes?relay=1", nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("get machine nodes: %w", err)
 	}
@@ -328,6 +342,13 @@ func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
 		return nil, fmt.Errorf("decode machine nodes: %w", err)
 	}
 	return &out, nil
+}
+
+func (c *Client) ReportRelay(s relay.Report) error {
+	return c.postJSON("/api/v2/server/machine/relay", map[string]any{
+		"id": s.ID, "target_id": s.TargetID, "version": s.Version, "batch": s.Batch,
+		"online": s.Online, "healthy": s.Healthy, "traffic": s.Traffic,
+	})
 }
 
 // injectAuth writes authentication fields into a payload map.
@@ -364,6 +385,8 @@ func (c *Client) authQuery() url.Values {
 	return q
 }
 
+var ErrInvalidBilling = errors.New("gateway rejected stale or inconsistent traffic attribution")
+
 // postJSON marshals a map payload (with auth fields injected) and POSTs it.
 func (c *Client) postJSON(path string, payload map[string]interface{}) error {
 	c.injectAuth(payload)
@@ -380,6 +403,9 @@ func (c *Client) postJSON(path string, payload map[string]interface{}) error {
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusUnprocessableEntity && payload["billing_batch"] != nil {
+			return ErrInvalidBilling
+		}
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("status %d: %s", resp.StatusCode, respBody)
 	}

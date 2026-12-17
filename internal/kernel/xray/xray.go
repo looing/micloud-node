@@ -75,6 +75,7 @@ type Xray struct {
 	inboundTag      string
 	lastKernelHash  string
 	cumTraffic      map[int][2]int64
+	cumVia          map[int]map[int][2]int64
 	draining        map[*xrayCore.Instance]drainingInstance
 	speedLimitFunc  func(string) *rate.Limiter
 
@@ -143,6 +144,10 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	xrayCreationMu.Lock()
 	inst, err := xrayCore.New(pbConfig)
 	ld := globalLimitDispatcher.Load()
+	if err == nil && ld != nil {
+		ld.relayPort = nodeConfig.ServerPort
+		ld.instance = inst
+	}
 	xrayCreationMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("create xray: %w", err)
@@ -302,7 +307,11 @@ func tlsEqual(a, b kernel.TLSCert) bool {
 // stats pipeline and connection state from the admission dispatcher when
 // available. The dispatcher intentionally no longer wraps transport links,
 // so traffic accounting must come from xray-core itself.
-func (x *Xray) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int, err error) {
+func (x *Xray) GetUserTraffic(ctx context.Context) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int, err error) {
+	return x.GetRoutedTraffic(ctx, nil)
+}
+
+func (x *Xray) GetRoutedTraffic(_ context.Context, via map[int]map[int][2]int64) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int, err error) {
 	if !x.running.Load() {
 		return nil, nil, 0, nil
 	}
@@ -326,6 +335,11 @@ func (x *Xray) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliv
 		x.collectCounters(mgr)
 	}
 	traffic = maps.Clone(x.cumTraffic)
+	if via != nil {
+		for id, m := range x.cumVia {
+			via[id] = maps.Clone(m)
+		}
+	}
 	x.mu.Unlock()
 
 	if ld != nil {
@@ -834,7 +848,7 @@ func drainConns(ld *LimitDispatcher, timeout time.Duration) {
 // collectCounters drains each counter exactly once into service-lifetime
 // cumulative totals. The caller holds x.mu, including during final drain.
 func (x *Xray) collectCounters(mgr stats.Manager) {
-	add := func(id, dir int, c stats.Counter) {
+	add := func(entry, id, dir int, c stats.Counter) {
 		if c == nil {
 			return
 		}
@@ -842,6 +856,17 @@ func (x *Xray) collectCounters(mgr stats.Manager) {
 			total := x.cumTraffic[id]
 			total[dir] += delta
 			x.cumTraffic[id] = total
+			if entry > 0 {
+				if x.cumVia == nil {
+					x.cumVia = make(map[int]map[int][2]int64)
+				}
+				if x.cumVia[entry] == nil {
+					x.cumVia[entry] = make(map[int][2]int64)
+				}
+				part := x.cumVia[entry][id]
+				part[dir] += delta
+				x.cumVia[entry][id] = part
+			}
 		}
 	}
 	// The built-in manager also exposes counters of recently removed users.
@@ -849,6 +874,15 @@ func (x *Xray) collectCounters(mgr stats.Manager) {
 		VisitCounters(func(string, stats.Counter) bool)
 	}); ok {
 		all.VisitCounters(func(name string, c stats.Counter) bool {
+			entry := 0
+			if suffix, via := strings.CutPrefix(name, "relay>>>"); via {
+				raw, rest, found := strings.Cut(suffix, ">>>")
+				num, err := strconv.Atoi(raw)
+				if !found || err != nil || num <= 0 {
+					return true
+				}
+				entry, name = num, rest
+			}
 			user, ok := strings.CutPrefix(name, "user>>>user@")
 			if !ok {
 				return true
@@ -863,9 +897,9 @@ func (x *Xray) collectCounters(mgr stats.Manager) {
 			}
 			switch direction {
 			case "uplink":
-				add(id, 0, c)
+				add(entry, id, 0, c)
 			case "downlink":
-				add(id, 1, c)
+				add(entry, id, 1, c)
 			}
 			return true
 		})
@@ -873,8 +907,8 @@ func (x *Xray) collectCounters(mgr stats.Manager) {
 	}
 	for _, u := range x.users {
 		prefix := "user>>>" + userEmail(u.ID) + ">>>traffic>>>"
-		add(u.ID, 0, mgr.GetCounter(prefix+"uplink"))
-		add(u.ID, 1, mgr.GetCounter(prefix+"downlink"))
+		add(0, u.ID, 0, mgr.GetCounter(prefix+"uplink"))
+		add(0, u.ID, 1, mgr.GetCounter(prefix+"downlink"))
 	}
 }
 

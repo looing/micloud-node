@@ -14,6 +14,7 @@ import (
 	"github.com/looing/micloud-node/internal/model"
 	"github.com/looing/micloud-node/internal/nlog"
 	"github.com/looing/micloud-node/internal/panel"
+	"github.com/looing/micloud-node/internal/relay"
 	"github.com/looing/micloud-node/internal/service"
 )
 
@@ -51,6 +52,8 @@ type Orchestrator struct {
 	// for sync.nodes events without blocking the main loop.
 	runCtx context.Context
 
+	discoveryMu  sync.Mutex
+	relays       *relay.Manager
 	pullInterval time.Duration
 }
 
@@ -61,9 +64,11 @@ func New(cfg *config.Config) *Orchestrator {
 		Token:     cfg.Machine.Token,
 		MachineID: cfg.Machine.MachineID,
 	}
+	client := panel.NewClient(panelCfg)
 	return &Orchestrator{
 		cfg:       cfg,
-		client:    panel.NewClient(panelCfg),
+		client:    client,
+		relays:    relay.New(client.ReportRelay),
 		nodes:     make(map[int]*nodeHandle),
 		mailboxes: make(map[int]*controlplane.NodeMailbox),
 		statuses:  make(map[int]chan<- controlplane.StatusChange),
@@ -87,6 +92,8 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		nodesResp, err = o.client.GetMachineNodes()
 	}
 	o.applyIntervals(nodesResp.BaseConfig)
+	o.relays.Sync(ctx, nodesResp.Relays)
+	defer o.relays.Close()
 	nlog.Core().Info(fmt.Sprintf("machine %d: discovered %d nodes",
 		o.cfg.Machine.MachineID, len(nodesResp.Nodes)))
 
@@ -226,12 +233,22 @@ func (o *Orchestrator) stopAll() {
 // ─── Node discovery ──────────────────────────────────────────────────────
 
 func (o *Orchestrator) rediscover(ctx context.Context) {
+	o.discoveryMu.Lock()
+	defer o.discoveryMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 	nodesResp, err := o.client.GetMachineNodes()
 	if err != nil {
+		o.relays.Expire()
 		nlog.Core().Warn("machine node discovery failed", "error", err)
 		return
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
+	o.relays.Sync(ctx, nodesResp.Relays)
 	wanted := make(map[int]panel.MachineNode, len(nodesResp.Nodes))
 	for _, n := range nodesResp.Nodes {
 		wanted[n.ID] = n

@@ -49,6 +49,8 @@ type Snapshot struct {
 }
 
 type ReportPayload struct {
+	Batch   string
+	Via     map[int]map[int][2]int64
 	Traffic map[int][2]int64
 	Alive   map[int][]string
 	Online  map[int]int

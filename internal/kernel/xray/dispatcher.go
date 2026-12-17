@@ -14,10 +14,12 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
+	xrayCore "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 
 	"github.com/looing/micloud-node/internal/nlog"
+	"github.com/looing/micloud-node/internal/relay"
 )
 
 // Access xray's internal config creator registry so we can replace the
@@ -66,6 +68,9 @@ func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{
 // intact, so the dispatcher is limited to gate-keeping and safe connection
 // lifecycle bookkeeping.
 type LimitDispatcher struct {
+	relayPort int
+	instance  *xrayCore.Instance
+	entries   sync.Map
 	inner     interface{}        // original DefaultDispatcher (Feature + Dispatcher)
 	innerDisp routing.Dispatcher // same object, typed as Dispatcher
 
@@ -104,12 +109,12 @@ func (ic *ipCounter) aliveIPs() map[string]bool {
 // ─── routing.Dispatcher ──────────────────────────────────────────────────────
 
 func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
-	email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
+	email, sourceIP, isTCP, entry, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return nil, err
 	}
 
-	link, err := d.innerDisp.Dispatch(ctx, dest)
+	link, err := d.forEntry(entry).Dispatch(ctx, dest)
 	if err != nil {
 		if email != "" && isTCP {
 			d.delConn(email, sourceIP)
@@ -124,34 +129,48 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 }
 
 func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
-	email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
+	email, sourceIP, isTCP, entry, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return err
 	}
 
 	if email != "" {
-		d.trackLink(link, email, sourceIP, isTCP)
+		// DispatchLink holds the inbound session synchronously. In particular,
+		// Hysteria may return on QUIC close without closing its writer.
+		d.connCount.Add(1)
+		defer d.connCount.Add(-1)
+		if isTCP {
+			defer d.delConn(email, sourceIP)
+		}
 	}
-	return d.innerDisp.DispatchLink(ctx, dest, link)
+	return d.forEntry(entry).DispatchLink(ctx, dest, link)
 }
 
 // identifyAndCheck extracts user identity from the session context, enforces
 // device limits, and returns the user's email, source IP, and TCP flag.
 // Returns a non-nil error only when the connection should be rejected.
-func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destination) (email, sourceIP string, isTCP bool, err error) {
+func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destination) (email, sourceIP string, isTCP bool, entry int, err error) {
 	si := session.InboundFromContext(ctx)
 	if si == nil || si.User == nil || len(si.User.Email) == 0 {
-		return "", "", false, nil
+		return "", "", false, 0, nil
 	}
 	email = si.User.Email
 	sourceIP = si.Source.Address.IP().String()
-	isTCP = dest.Network == net.Network_TCP
+	flow := relay.Lookup(d.relayPort, sourceIP, uint16(si.Source.Port))
+	sourceIP = flow.Source(sourceIP)
+	isTCP = dest.Network == net.Network_TCP || flow != nil
 
 	if d.checkDeviceLimit(email, sourceIP, isTCP) {
 		nlog.Core().Debug("xray: device limit exceeded", "email", email, "ip", sourceIP)
-		return "", "", false, errors.New("device limit exceeded for " + email)
+		return "", "", false, 0, errors.New("device limit exceeded for " + email)
 	}
-	return email, sourceIP, isTCP, nil
+	if flow != nil {
+		d.mu.RLock()
+		uid := d.emailToUID[email]
+		d.mu.RUnlock()
+		flow.Authenticate(uid)
+	}
+	return email, sourceIP, isTCP, flow.EntryID(), nil
 }
 
 // trackLink records connection lifecycle without mutating xray-core owned

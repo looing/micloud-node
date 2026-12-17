@@ -15,6 +15,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/looing/micloud-node/internal/nlog"
+	"github.com/looing/micloud-node/internal/relay"
 )
 
 // ipPool caches ipSnapshot maps to reduce allocations.
@@ -26,8 +27,23 @@ var ipPool = sync.Pool{
 
 // ─── Per-user statistics ────────────────────────────────────────────────────
 
+func (u *userStats) entry(id int) *byteTotals {
+	if u == nil || id <= 0 {
+		return nil
+	}
+	v, _ := u.entries.LoadOrStore(id, new(byteTotals))
+	return v.(*byteTotals)
+}
+func (u *userStats) totals(v *byteTotals) *byteTotals {
+	if v != nil {
+		return v
+	}
+	return u.byteTotals
+}
+
 // byteTotals is shared by connections for one user ID across instance swaps.
 type byteTotals struct {
+	entries  sync.Map // relay ID -> independent authenticated counters
 	upload   atomic.Int64
 	download atomic.Int64
 }
@@ -125,9 +141,10 @@ func (u *userStats) aliveIPList() map[string]bool {
 //   - Close callback to decrement IP refcounts
 //   - Per-connection rate limit token accumulation (amortized WaitN)
 type ConnTracker struct {
-	usersMu sync.RWMutex
-	users   map[int]*userStats // userID → stats
-	uuidMap map[string]int     // UUID → userID (for lookup in RoutedConnection)
+	relayPort int
+	usersMu   sync.RWMutex
+	users     map[int]*userStats // userID → stats
+	uuidMap   map[string]int     // UUID → userID (for lookup in RoutedConnection)
 
 	// speedLimitFunc resolves a user UUID to a *rate.Limiter.
 	speedLimitFunc atomic.Pointer[func(uuid string) *rate.Limiter]
@@ -224,6 +241,8 @@ func (t *ConnTracker) RoutedConnection(
 ) net.Conn {
 	uuid := metadata.User
 	sourceIP := metadata.Source.Addr.String()
+	flow := relay.Lookup(t.relayPort, sourceIP, metadata.Source.Port)
+	sourceIP = flow.Source(sourceIP)
 
 	t.usersMu.RLock()
 	uid := t.uuidMap[uuid]
@@ -244,6 +263,7 @@ func (t *ConnTracker) RoutedConnection(
 
 	// Register connection
 	if us != nil {
+		flow.Authenticate(uid)
 		us.addConn(sourceIP)
 	}
 
@@ -255,6 +275,7 @@ func (t *ConnTracker) RoutedConnection(
 	return &trackedConn{
 		Conn:     conn,
 		us:       us,
+		via:      us.entry(flow.EntryID()),
 		sourceIP: sourceIP,
 		limiter:  lim,
 		ctx:      ctx,
@@ -271,6 +292,8 @@ func (t *ConnTracker) RoutedPacketConnection(
 ) N.PacketConn {
 	uuid := metadata.User
 	sourceIP := metadata.Source.Addr.String()
+	flow := relay.Lookup(t.relayPort, sourceIP, metadata.Source.Port)
+	sourceIP = flow.Source(sourceIP)
 
 	t.usersMu.RLock()
 	uid := t.uuidMap[uuid]
@@ -290,6 +313,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 	}
 
 	if us != nil {
+		flow.Authenticate(uid)
 		us.addConn(sourceIP)
 	}
 
@@ -301,6 +325,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 	return &trackedPacketConn{
 		PacketConn: conn,
 		us:         us,
+		via:        us.entry(flow.EntryID()),
 		sourceIP:   sourceIP,
 		limiter:    lim,
 		ctx:        ctx,
@@ -382,12 +407,29 @@ func (t *ConnTracker) checkDeviceGate(us *userStats, userID int, sourceIP string
 // GetUserTraffic returns per-user cumulative traffic and alive IPs.
 // This is O(users), not O(connections).
 func (t *ConnTracker) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int) {
+	return t.getTraffic(nil)
+}
+
+func (t *ConnTracker) getTraffic(via map[int]map[int][2]int64) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int) {
 	t.usersMu.RLock()
 	traffic = make(map[int][2]int64, len(t.users))
 	aliveIPs = make(map[int]map[string]bool, len(t.users))
 	for uid, us := range t.users {
 		up := us.upload.Load()
 		down := us.download.Load()
+		us.entries.Range(func(k, v any) bool {
+			entry, c := k.(int), v.(*byteTotals)
+			pair := [2]int64{c.upload.Load(), c.download.Load()}
+			up += pair[0]
+			down += pair[1]
+			if via != nil {
+				if via[entry] == nil {
+					via[entry] = make(map[int][2]int64)
+				}
+				via[entry][uid] = pair
+			}
+			return true
+		})
 		if up > 0 || down > 0 {
 			traffic[uid] = [2]int64{up, down}
 		}
@@ -517,6 +559,7 @@ func (r *RateLimitedReadCloser) Read(b []byte) (int, error) {
 
 type trackedConn struct {
 	net.Conn
+	via      *byteTotals
 	us       *userStats // per-user stats (upload/download atomics + IP tracking)
 	sourceIP string
 	limiter  *rate.Limiter
@@ -538,7 +581,7 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	if n > 0 {
 		if c.us != nil {
-			c.us.upload.Add(int64(n)) // 从入站读取 = 用户上传
+			c.us.totals(c.via).upload.Add(int64(n)) // 从入站读取 = 用户上传
 		}
 		if c.limiter != nil {
 			if werr := c.readWait.wait(c.ctx, c.limiter, n); werr != nil {
@@ -562,7 +605,7 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 
 	n, err := c.Conn.Write(b)
 	if n > 0 && c.us != nil {
-		c.us.download.Add(int64(n)) // 向入站写入 = 用户下载
+		c.us.totals(c.via).download.Add(int64(n)) // 向入站写入 = 用户下载
 	}
 	return n, err
 }
@@ -595,14 +638,14 @@ func (c *trackedConn) UnwrapReader() (io.Reader, []N.CountFunc) {
 	if c.us == nil {
 		return c.Conn, nil
 	}
-	return c.Conn, []N.CountFunc{c.makeCountFunc(&c.us.upload)} // 从入站读取 = 用户上传
+	return c.Conn, []N.CountFunc{c.makeCountFunc(&c.us.totals(c.via).upload)} // 从入站读取 = 用户上传
 }
 
 func (c *trackedConn) UnwrapWriter() (io.Writer, []N.CountFunc) {
 	if c.us == nil {
 		return c.Conn, nil
 	}
-	return c.Conn, []N.CountFunc{c.makeCountFunc(&c.us.download)} // 向入站写入 = 用户下载
+	return c.Conn, []N.CountFunc{c.makeCountFunc(&c.us.totals(c.via).download)} // 向入站写入 = 用户下载
 }
 
 func (c *trackedConn) Upstream() any           { return c.Conn }
@@ -613,6 +656,7 @@ func (c *trackedConn) WriterReplaceable() bool { return true }
 
 type trackedPacketConn struct {
 	N.PacketConn
+	via      *byteTotals
 	us       *userStats
 	sourceIP string
 	limiter  *rate.Limiter
@@ -630,7 +674,7 @@ func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, err
 	if err == nil {
 		n := int64(buffer.Len())
 		if c.us != nil {
-			c.us.upload.Add(n) // 从入站读取 = 用户上传
+			c.us.totals(c.via).upload.Add(n) // 从入站读取 = 用户上传
 		}
 		if c.limiter != nil {
 			if werr := c.readWait.wait(c.ctx, c.limiter, int(n)); werr != nil {
@@ -652,7 +696,7 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 
 	err := c.PacketConn.WritePacket(buffer, dest)
 	if err == nil && c.us != nil {
-		c.us.download.Add(n) // 向入站写入 = 用户下载
+		c.us.totals(c.via).download.Add(n) // 向入站写入 = 用户下载
 	}
 	return err
 }
@@ -683,14 +727,14 @@ func (c *trackedPacketConn) UnwrapPacketReader() (N.PacketReader, []N.CountFunc)
 	if c.us == nil {
 		return c.PacketConn, nil
 	}
-	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.upload)}
+	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.totals(c.via).upload)}
 }
 
 func (c *trackedPacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc) {
 	if c.us == nil {
 		return c.PacketConn, nil
 	}
-	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.download)}
+	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.totals(c.via).download)}
 }
 
 // Generic packet unwrapping must not bypass the counters. The count-aware

@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -25,10 +27,13 @@ import (
 	"github.com/looing/micloud-node/internal/model"
 	"github.com/looing/micloud-node/internal/monitor"
 	"github.com/looing/micloud-node/internal/nlog"
+	"github.com/looing/micloud-node/internal/panel"
 	"github.com/looing/micloud-node/internal/tracker"
 )
 
 type Service struct {
+	billingMu  sync.Mutex
+	retry      *controlplane.ReportPayload
 	ruleSource *geodata.GroupSource
 	ruleHash   string
 
@@ -1006,13 +1011,22 @@ func (s *Service) trackAndEnforce(ctx context.Context) {
 		return
 	}
 
-	traffic, aliveIPs, connCount, err := s.kernel.GetUserTraffic(ctx)
+	via := make(tracker.Entries)
+	var traffic map[int][2]int64
+	var aliveIPs map[int]map[string]bool
+	var connCount int
+	var err error
+	if k, ok := s.kernel.(routedKernel); ok {
+		traffic, aliveIPs, connCount, err = k.GetRoutedTraffic(ctx, via)
+	} else {
+		traffic, aliveIPs, connCount, err = s.kernel.GetUserTraffic(ctx)
+	}
 	if err != nil {
 		nlog.Core().Debug("get user traffic failed", "error", err)
 		return
 	}
 
-	s.tracker.Process(traffic, aliveIPs, connCount)
+	s.tracker.ProcessRouted(traffic, via, aliveIPs, connCount)
 
 	// Only log stats if there's actual traffic or connections
 	if connCount > 0 || len(traffic) > 0 {
@@ -1022,6 +1036,45 @@ func (s *Service) trackAndEnforce(ctx context.Context) {
 			nlog.TrackerStats(connCount, len(traffic))
 		}
 	}
+}
+
+type routedKernel interface {
+	GetRoutedTraffic(context.Context, tracker.Entries) (map[int][2]int64, map[int]map[string]bool, int, error)
+}
+
+// A lost acknowledgement must retry the same batch. Never combine it with
+// newer deltas under a new ID, or replay stale online state.
+func (s *Service) sendBilling(p controlplane.ReportPayload) error {
+	s.billingMu.Lock()
+	defer s.billingMu.Unlock()
+	_, machine := s.sink.(*controlplane.MachinePanelControlPlane)
+	if s.retry != nil {
+		if err := s.sink.Report(*s.retry); err != nil {
+			if errors.Is(err, panel.ErrInvalidBilling) {
+				s.retry = nil
+			}
+			s.tracker.RestoreBilling(p.Traffic, p.Via)
+			return err
+		}
+		s.retry = nil
+	}
+	if machine && len(p.Traffic) > 0 {
+		var id [16]byte
+		rand.Read(id[:])
+		p.Batch = fmt.Sprintf("%x", id)
+	}
+	if err := s.sink.Report(p); err != nil {
+		if errors.Is(err, panel.ErrInvalidBilling) {
+			return err
+		}
+		if p.Batch != "" {
+			s.retry = &controlplane.ReportPayload{Batch: p.Batch, Traffic: p.Traffic, Via: p.Via}
+		} else {
+			s.tracker.RestoreBilling(p.Traffic, p.Via)
+		}
+		return err
+	}
+	return nil
 }
 
 // pushReportAsync sends the report in a background goroutine so the select
@@ -1040,7 +1093,7 @@ func (s *Service) pushReportAsync() {
 		return
 	}
 
-	traffic := s.tracker.FlushTraffic()
+	traffic, via := s.tracker.FlushBilling()
 	aliveIPs := s.tracker.FlushAliveIPs()
 	online := s.tracker.CurrentOnline()
 	status := monitor.Collect()
@@ -1052,11 +1105,8 @@ func (s *Service) pushReportAsync() {
 	go func() {
 		defer close(done)
 		defer s.pushActive.Store(false)
-		if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, Metrics: metrics}); err != nil {
+		if err := s.sendBilling(controlplane.ReportPayload{Traffic: traffic, Via: via, Alive: aliveIPs, Online: online, Metrics: metrics}); err != nil {
 			nlog.Core().Warn("failed to push report", "error", err)
-			if len(traffic) > 0 {
-				s.tracker.RestoreTraffic(traffic)
-			}
 			if len(aliveIPs) > 0 {
 				s.tracker.RestoreAliveIPs(aliveIPs)
 			}
@@ -1084,14 +1134,14 @@ func (s *Service) pushReportSync() {
 	}
 	// The regular tracking tick may be several seconds behind the kernel.
 	s.trackAndEnforce(context.Background())
-	traffic := s.tracker.FlushTraffic()
+	traffic, via := s.tracker.FlushBilling()
 	aliveIPs := s.tracker.FlushAliveIPs()
 	online := s.tracker.CurrentOnline()
 	status := monitor.Collect()
 	metrics := s.buildMetrics(status)
 	metrics["kernel_status"] = s.kernel.IsRunning()
 
-	if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, Metrics: metrics}); err != nil {
+	if err := s.sendBilling(controlplane.ReportPayload{Traffic: traffic, Via: via, Alive: aliveIPs, Online: online, Metrics: metrics}); err != nil {
 		nlog.Core().Warn("failed to push final report", "error", err)
 	}
 }

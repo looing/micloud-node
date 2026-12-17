@@ -39,7 +39,8 @@ type Tracker struct {
 
 	// pending accumulates deltas between flushes.
 	// Protected by mu — written by Process, drained by FlushTraffic.
-	pendingTraffic map[int][2]int64
+	pendingTraffic              map[int][2]int64
+	lastEntries, pendingEntries Entries
 
 	// live holds the current snapshot, swapped atomically.
 	// Readers load this pointer without any lock.
@@ -52,7 +53,7 @@ type Tracker struct {
 
 func New() *Tracker {
 	t := &Tracker{
-		lastSeen:       make(map[int][2]int64),
+		lastEntries: make(Entries), pendingEntries: make(Entries), lastSeen: make(map[int][2]int64),
 		pendingTraffic: make(map[int][2]int64),
 	}
 	// Publish initial empty snapshot.
@@ -72,13 +73,14 @@ func (t *Tracker) Process(
 	kernelAliveIPs map[int]map[string]bool,
 	connCount int,
 ) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.ProcessRouted(cumTraffic, nil, kernelAliveIPs, connCount)
+}
 
-	var cycleIn, cycleOut int64
+type Entries = map[int]map[int][2]int64
 
-	for uid, cum := range cumTraffic {
-		prev := t.lastSeen[uid]
+func accumulate(last, pending map[int][2]int64, current map[int][2]int64) (cycleIn, cycleOut int64) {
+	for uid, cum := range current {
+		prev := last[uid]
 		deltaUp := cum[0] - prev[0]
 		deltaDown := cum[1] - prev[1]
 
@@ -90,19 +92,39 @@ func (t *Tracker) Process(
 			deltaDown = cum[1]
 		}
 
-		t.lastSeen[uid] = cum
+		last[uid] = cum
 
 		if deltaUp > 0 || deltaDown > 0 {
-			cur := t.pendingTraffic[uid]
+			cur := pending[uid]
 			cur[0] += deltaUp
 			cur[1] += deltaDown
-			t.pendingTraffic[uid] = cur
+			pending[uid] = cur
 
 			cycleOut += deltaUp
 			cycleIn += deltaDown
 		}
 	}
 
+	return
+}
+
+func (t *Tracker) ProcessRouted(cumTraffic map[int][2]int64, via Entries, kernelAliveIPs map[int]map[string]bool, connCount int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cycleIn, cycleOut := accumulate(t.lastSeen, t.pendingTraffic, cumTraffic)
+	for entry, users := range via {
+		if t.lastEntries[entry] == nil {
+			t.lastEntries[entry] = make(map[int][2]int64)
+		}
+		pending := t.pendingEntries[entry]
+		if pending == nil {
+			pending = make(map[int][2]int64)
+		}
+		accumulate(t.lastEntries[entry], pending, users)
+		if len(pending) > 0 {
+			t.pendingEntries[entry] = pending
+		}
+	}
 	// Compute online from alive IPs.
 	online := make(map[int]int, len(kernelAliveIPs))
 	for uid, ips := range kernelAliveIPs {
@@ -122,21 +144,39 @@ func (t *Tracker) Process(
 // FlushTraffic returns accumulated per-user traffic and resets the pending buffer.
 // Swap buffers under mu so the caller owns the returned map.
 func (t *Tracker) FlushTraffic() map[int][2]int64 {
+	total, _ := t.FlushBilling()
+	return total
+}
+
+// Total and its subsets must always move together, including on retries.
+func (t *Tracker) FlushBilling() (map[int][2]int64, Entries) {
 	t.mu.Lock()
 	data := t.pendingTraffic
 	t.pendingTraffic = make(map[int][2]int64, len(data))
+	via := t.pendingEntries
+	t.pendingEntries = make(Entries)
 	t.mu.Unlock()
-	return data
+	return data, via
 }
 
 // RestoreTraffic adds traffic back (used when push to panel fails).
-func (t *Tracker) RestoreTraffic(data map[int][2]int64) {
+func (t *Tracker) RestoreTraffic(data map[int][2]int64) { t.RestoreBilling(data, nil) }
+func (t *Tracker) RestoreBilling(data map[int][2]int64, via Entries) {
 	t.mu.Lock()
 	for uid, d := range data {
 		cur := t.pendingTraffic[uid]
 		cur[0] += d[0]
 		cur[1] += d[1]
 		t.pendingTraffic[uid] = cur
+	}
+	for id, users := range via {
+		if t.pendingEntries[id] == nil {
+			t.pendingEntries[id] = make(map[int][2]int64)
+		}
+		for uid, pair := range users {
+			old := t.pendingEntries[id][uid]
+			t.pendingEntries[id][uid] = [2]int64{old[0] + pair[0], old[1] + pair[1]}
+		}
 	}
 	t.mu.Unlock()
 }
