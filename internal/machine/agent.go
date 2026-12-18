@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/looing/micloud-node/internal/nlog"
 	"github.com/gorilla/websocket"
+	"github.com/looing/micloud-node/internal/nlog"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/host"
@@ -20,6 +20,7 @@ import (
 )
 
 type Sample struct {
+	ProbeSummary  string  `json:"probeSummary,omitempty"`
 	CPU           float64 `json:"cpu"`
 	CpuCores      int     `json:"cpuCores"`
 	LoadOne       float64 `json:"loadOne"`
@@ -43,6 +44,7 @@ type Sample struct {
 }
 
 type sampler struct {
+	probes   probeState
 	s        Sample
 	previous time.Time
 	diskAt   time.Time
@@ -64,6 +66,7 @@ func newSampler(version string) *sampler {
 }
 func (m *sampler) collect(now time.Time) (Sample, error) {
 	s := m.s
+	s.ProbeSummary = m.probes.summary()
 	v, err := mem.VirtualMemory()
 	if err != nil {
 		return s, err
@@ -136,6 +139,7 @@ func (o *Orchestrator) agent(ctx context.Context) {
 		return
 	}
 	m := newSampler(o.Version)
+	go m.probes.run(ctx)
 	delays := []time.Duration{5, 10, 30, 60, 300}
 	attempt := 0
 	for ctx.Err() == nil {
