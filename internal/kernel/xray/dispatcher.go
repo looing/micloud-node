@@ -156,8 +156,7 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 	}
 	email = si.User.Email
 	sourceIP = si.Source.Address.IP().String()
-	flow := relay.Lookup(d.relayPort, sourceIP, uint16(si.Source.Port))
-	sourceIP = flow.Source(sourceIP)
+	flow, sourceIP := relay.Resolve(d.relayPort, sourceIP, uint16(si.Source.Port))
 	isTCP = dest.Network == net.Network_TCP || flow != nil
 
 	if d.checkDeviceLimit(email, sourceIP, isTCP) {

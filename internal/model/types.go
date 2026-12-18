@@ -3,6 +3,8 @@ package model
 import "github.com/looing/micloud-node/internal/config"
 
 type NodeSpec struct {
+	// Set only on the in-process loopback hop after origin TLS termination.
+	OriginTLS       bool `json:"-"`
 	GroupRoutes     []GroupRoute
 	Protocol        string
 	ListenIP        string

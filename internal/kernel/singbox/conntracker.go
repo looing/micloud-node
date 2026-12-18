@@ -241,8 +241,7 @@ func (t *ConnTracker) RoutedConnection(
 ) net.Conn {
 	uuid := metadata.User
 	sourceIP := metadata.Source.Addr.String()
-	flow := relay.Lookup(t.relayPort, sourceIP, metadata.Source.Port)
-	sourceIP = flow.Source(sourceIP)
+	flow, sourceIP := relay.Resolve(t.relayPort, sourceIP, metadata.Source.Port)
 
 	t.usersMu.RLock()
 	uid := t.uuidMap[uuid]
@@ -292,8 +291,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 ) N.PacketConn {
 	uuid := metadata.User
 	sourceIP := metadata.Source.Addr.String()
-	flow := relay.Lookup(t.relayPort, sourceIP, metadata.Source.Port)
-	sourceIP = flow.Source(sourceIP)
+	flow, sourceIP := relay.Resolve(t.relayPort, sourceIP, metadata.Source.Port)
 
 	t.usersMu.RLock()
 	uid := t.uuidMap[uuid]

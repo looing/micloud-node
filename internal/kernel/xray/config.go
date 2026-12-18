@@ -458,6 +458,10 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 
 	applyStreamSettings(base, nc, tc)
 
+	if nc.OriginTLS && nc.ListenIP == "127.0.0.1" {
+		return base
+	}
+
 	// Trojan requires TLS or Reality to be enabled.
 	// If the panel didn't explicitly set TLS=1 or TLS=2, but we have certs,
 	// we should enable a default TLS config to ensure the inbound can start.

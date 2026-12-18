@@ -7,11 +7,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/go-viper/mapstructure/v2"
 	"github.com/looing/micloud-node/internal/config"
 	"github.com/looing/micloud-node/internal/kernel"
 	"github.com/looing/micloud-node/internal/model"
 	"github.com/looing/micloud-node/internal/nlog"
-	"github.com/go-viper/mapstructure/v2"
 )
 
 // M is a shorthand for building JSON-like maps
@@ -765,6 +765,10 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 		}
 	} else if nc.TLS == 2 {
 		base["tls"] = buildRealityConfig(nc)
+	}
+
+	if nc.OriginTLS && nc.ListenIP == "127.0.0.1" {
+		return base
 	}
 
 	// If still no TLS/Reality but cert paths exist, enable TLS (panel may omit tls=1).

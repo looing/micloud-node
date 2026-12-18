@@ -25,6 +25,34 @@ type socket struct {
 
 var localFlows sync.Map
 
+// An HTTP upgrade goes through a local listener. Keep its original relay
+// flow for accounting, even when the CDN address is replaced for admission.
+type upgradeSource struct {
+	origin *flow
+	ip     string
+}
+
+var upgrades sync.Map
+
+func BindUpgrade(listener int, port uint16, origin *flow, ip string) (func(), bool) {
+	key := socket{listener, port}
+	value := &upgradeSource{origin, ip}
+	if _, loaded := upgrades.LoadOrStore(key, value); loaded {
+		return nil, false
+	}
+	return func() { upgrades.CompareAndDelete(key, value) }, true
+}
+func Resolve(listener int, ip string, port uint16) (*flow, string) {
+	if ip == "127.0.0.1" || ip == "::ffff:127.0.0.1" {
+		if value, ok := upgrades.Load(socket{listener, port}); ok {
+			v := value.(*upgradeSource)
+			return v.origin, v.ip
+		}
+	}
+	f := Lookup(listener, ip, port)
+	return f, f.Source(ip)
+}
+
 type flow struct {
 	owner    *meter
 	socket   socket

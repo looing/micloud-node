@@ -78,6 +78,12 @@ func dialProtocol(t *testing.T, protocol, addr string, port int, uuid string, tc
 		c = ws
 		protocol = "vless"
 	}
+	return protocolStream(t, c, protocol, port, uuid)
+}
+
+func protocolStream(t *testing.T, c net.Conn, protocol string, port int, uuid string) net.Conn {
+	t.Helper()
+	var e error
 	dst := M.SocksaddrFrom(netip.MustParseAddr("127.0.0.1"), uint16(port))
 	var out net.Conn
 	switch protocol {
