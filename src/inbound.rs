@@ -29,7 +29,7 @@ pub async fn serve(
 ) -> Result<()> {
     let ep = changes.borrow_and_update().clone();
     let direct = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (mut stream, user, ip, vmess) = timeout(HANDSHAKE, async {
+    let (mut stream, user, ip, vmess, mieru) = timeout(HANDSHAKE, async {
         let mut ip = socket.peer_addr()?.ip().to_canonical();
         if ep.expect_proxy || proxy_protocol::trusted(ip, &ep.trust) {
             ip = proxy_protocol::source(&mut socket, ip, &ep.trust).await?;
@@ -48,17 +48,27 @@ pub async fn serve(
         } else {
             Box::new(socket)
         };
+        let mut mieru = None;
         let (user, vmess) = if ep.config.protocol == "vmess" {
             let (user, request) = crate::vmess::authenticate(&mut io, &ep).await?;
             (user, Some(request))
+        } else if ep.config.protocol == "mieru" {
+            let (user, request) = crate::mieru::authenticate(&mut io, &ep).await?;
+            mieru = Some(request);
+            (user, None)
         } else {
             (authenticate(&mut io, &ep).await?, None)
         };
-        Ok::<_, anyhow::Error>((io, user, ip, vmess))
+        Ok::<_, anyhow::Error>((io, user, ip, vmess, mieru))
     })
     .await??;
     let session = Arc::new(ledger.open(ep.id, &user, ip)?);
     let process = async {
+        if let Some(request) = mieru {
+            return request
+                .serve(stream, ep.clone(), user.clone(), session)
+                .await;
+        }
         if let Some(request) = vmess {
             return request.serve(stream, &ep, &user, &session).await;
         }
@@ -210,7 +220,7 @@ pub(crate) async fn transfer(
     }
 }
 
-async fn relay(
+pub(crate) async fn relay(
     io: impl AsyncRead + AsyncWrite + Unpin,
     remote: TcpStream,
     session: &Session,

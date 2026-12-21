@@ -74,7 +74,7 @@ impl Endpoint {
         ensure!(
             matches!(
                 c.protocol.as_str(),
-                "trojan" | "anytls" | "vless" | "hysteria" | "vmess"
+                "trojan" | "anytls" | "vless" | "hysteria" | "vmess" | "mieru"
             ),
             "unsupported protocol {}",
             c.protocol
@@ -95,6 +95,14 @@ impl Endpoint {
                     .is_none_or(|m| m == "peer"),
             "unsupported TLS or IP policy"
         );
+        if c.protocol == "mieru" {
+            ensure!(
+                (c.mieru_transport.is_empty() || c.mieru_transport.eq_ignore_ascii_case("tcp"))
+                    && c.traffic_pattern.is_empty()
+                    && c.tls == 0,
+                "expected Mieru TCP with default traffic pattern"
+            );
+        }
         if c.protocol == "hysteria" {
             ensure!(
                 c.version == 2 && c.obfs.is_empty(),
@@ -111,7 +119,7 @@ impl Endpoint {
         } else {
             None
         };
-        let tls = if c.tls == 1 || !matches!(c.protocol.as_str(), "vless" | "vmess") {
+        let tls = if c.tls == 1 || !matches!(c.protocol.as_str(), "vless" | "vmess" | "mieru") {
             let cert = c.cert_config.as_ref().context("missing TLS certificate")?;
             ensure!(cert.cert_mode == "content", "expected pushed certificate");
             let chain = rustls_pemfile::certs(&mut cert.cert_content.as_bytes())

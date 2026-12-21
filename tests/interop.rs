@@ -20,7 +20,20 @@ async fn go_clients_to_native_listeners() {
         .unwrap()
         .local_addr()
         .unwrap();
-    let snapshot:Snapshot=serde_json::from_value(json!({"machine_id":1,"nodes":[{"id":1,"user_set":1,"config":{"protocol":"vmess","network":"tcp","server_port":addr.port()}},{"id":2,"user_set":1,"config":{"protocol":"vless","network":"tcp","tls":2,"flow":"xtls-rprx-vision","server_port":vless.port(),"tls_settings":{"server_name":"localhost","private_key":URL_SAFE_NO_PAD.encode(secret.as_bytes()),"public_key":public,"short_id":"01020304"}}}],"users":{"1":[{"id":1,"uuid":key,"blocked_services":0,"device_limit":0,"speed_limit":0}]}})).unwrap();
+    let mieru = TcpListener::bind((ip, 0))
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let udp = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+    let udp_addr = udp.local_addr().unwrap();
+    let udp_echo = tokio::spawn(async move {
+        let mut buf = [0; 2048];
+        while let Ok((n, peer)) = udp.recv_from(&mut buf).await {
+            let _ = udp.send_to(&buf[..n], peer).await;
+        }
+    });
+    let snapshot:Snapshot=serde_json::from_value(json!({"machine_id":1,"nodes":[{"id":3,"user_set":1,"config":{"protocol":"mieru","transport":"TCP","server_port":mieru.port()}},{"id":1,"user_set":1,"config":{"protocol":"vmess","network":"tcp","server_port":addr.port()}},{"id":2,"user_set":1,"config":{"protocol":"vless","network":"tcp","tls":2,"flow":"xtls-rprx-vision","server_port":vless.port(),"tls_settings":{"server_name":"localhost","private_key":URL_SAFE_NO_PAD.encode(secret.as_bytes()),"public_key":public,"short_id":"01020304"}}}],"users":{"1":[{"id":1,"uuid":key,"blocked_services":0,"device_limit":0,"speed_limit":0}]}})).unwrap();
     let mut rt = Runtime::new(ip, vec![]).unwrap();
     rt.apply(snapshot).await.unwrap();
     let server = TcpListener::bind((ip, 0)).await.unwrap();
@@ -47,6 +60,8 @@ async fn go_clients_to_native_listeners() {
                 &dest.to_string(),
                 &vless.to_string(),
                 &public,
+                &mieru.to_string(),
+                &udp_addr.to_string(),
             ])
             .status()
     })
@@ -54,5 +69,6 @@ async fn go_clients_to_native_listeners() {
     .unwrap()
     .unwrap();
     echo.abort();
+    udp_echo.abort();
     assert!(status.success());
 }

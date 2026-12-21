@@ -60,6 +60,10 @@ pub struct Config {
     pub padding_scheme: Vec<String>,
     #[serde(default, rename = "networkSettings")]
     pub transport: Value,
+    #[serde(default, rename = "transport")]
+    pub mieru_transport: String,
+    #[serde(default)]
+    pub traffic_pattern: String,
     #[serde(default)]
     pub tls_settings: Value,
     #[serde(default)]
