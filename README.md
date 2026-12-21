@@ -1,5 +1,9 @@
 # miCloud Node
 
+本分支的 Rust 机器服务请看 [安装、协议配置与迁移说明](MACHINE-RUST.md)。编译入口为 `cargo build --release --locked`，安装包由 `deploy/package.sh` 生成。下方原有 Go 版说明仅用于维护旧节点。
+
+## 旧版 Go 节点
+
 原 Xboard-Node，支持 miCloud Gateway 的节点服务和独立监控 Agent。新装使用 `micloud-node.service`、`/etc/micloud-node` 和 `/usr/local/bin/micloud-node`。旧服务沿用原名称与目录，避免生成第二套实例。管理命令仍为 `xbctl`。发布同时提供新旧二进制文件名，下载与升级使用 [looing/micloud-node](https://github.com/looing/micloud-node)。
 
 先发布包含两种文件名的版本，再启用新版安装脚本和 Panel 快捷部署。旧版 xbctl 内置旧仓库地址。若原地址不可用，使用新仓库的安装脚本执行 `sudo bash install.sh upgrade`，保留原配置。新装可显式指定同一版本的本地二进制文件。
