@@ -32,8 +32,9 @@ impl Accounts {
             needs("trojan"),
             needs("anytls") || needs("hysteria"),
         );
+        let vmess = needs("vmess");
         for user in users {
-            if needs("vmess") {
+            if vmess {
                 index.vmess.push(crate::vmess::Identity::new(&user)?);
             }
             if vless {
@@ -58,15 +59,28 @@ impl Accounts {
     }
 }
 
-pub(crate) struct Endpoint {
+// Long-lived connections keep their routing configuration and authenticated user,
+// never the full account index from a retired machine snapshot.
+pub(crate) struct Active {
     pub id: u32,
     pub config: Config,
+    pub padding: String,
+}
+
+pub(crate) struct Endpoint {
+    pub active: Arc<Active>,
     pub accounts: Arc<Accounts>,
     pub tls: Option<TlsAcceptor>,
     pub reality: Option<crate::reality::Reality>,
     pub trust: Arc<Vec<IpNet>>,
     pub expect_proxy: bool,
-    pub padding: String,
+}
+
+impl std::ops::Deref for Endpoint {
+    type Target = Active;
+    fn deref(&self) -> &Active {
+        &self.active
+    }
 }
 
 impl Endpoint {
@@ -147,14 +161,16 @@ impl Endpoint {
             )
         }
         Ok(Self {
-            id,
-            config: c,
+            active: Arc::new(Active {
+                id,
+                config: c,
+                padding,
+            }),
             accounts,
             tls,
             reality,
             trust,
             expect_proxy,
-            padding,
         })
     }
 }

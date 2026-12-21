@@ -192,6 +192,9 @@ async fn accept(
         Ok::<_, anyhow::Error>((conn, h3, user, session))
     })
     .await??;
+    let active = ep.active.clone();
+    drop(ep);
+    let ep = active;
     let mut jobs = JoinSet::new();
     let datagrams = udp(
         connection.clone(),
@@ -249,7 +252,7 @@ fn address(bytes: &[u8]) -> Result<(String, u16)> {
 async fn tcp(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
-    ep: Arc<Endpoint>,
+    ep: Arc<crate::runtime::Active>,
     user: Arc<User>,
     session: Arc<Session>,
 ) -> Result<()> {
@@ -307,7 +310,7 @@ struct Assembly {
 }
 async fn udp(
     conn: Connection,
-    ep: Arc<Endpoint>,
+    ep: Arc<crate::runtime::Active>,
     user: Arc<User>,
     session: Arc<Session>,
 ) -> Result<()> {
@@ -348,7 +351,7 @@ async fn udp(
 async fn udp_peer(
     key: &(u32, String, u16),
     conn: Connection,
-    ep: Arc<Endpoint>,
+    ep: Arc<crate::runtime::Active>,
     user: Arc<User>,
     session: Arc<Session>,
     mut rx: mpsc::Receiver<Bytes>,

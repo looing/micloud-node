@@ -217,7 +217,7 @@ impl Request {
     pub(crate) async fn serve(
         self,
         io: BoxTransport,
-        ep: Arc<Endpoint>,
+        ep: Arc<crate::runtime::Active>,
         user: Arc<User>,
         session: Arc<Session>,
     ) -> Result<()> {
@@ -310,7 +310,7 @@ async fn serve_one(
     id: u32,
     mut input: DuplexStream,
     sender: &mpsc::Sender<Frame>,
-    ep: &Endpoint,
+    ep: &crate::runtime::Active,
     user: &User,
     session: &Session,
 ) -> Result<()> {

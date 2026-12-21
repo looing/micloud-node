@@ -289,7 +289,7 @@ impl Request {
     pub async fn serve(
         mut self,
         mut io: BoxTransport,
-        ep: &Endpoint,
+        ep: &crate::runtime::Active,
         user: &User,
         session: &Session,
     ) -> Result<()> {

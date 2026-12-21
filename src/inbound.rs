@@ -62,6 +62,9 @@ pub async fn serve(
         Ok::<_, anyhow::Error>((io, user, ip, vmess, mieru))
     })
     .await??;
+    let active = ep.active.clone();
+    drop(ep);
+    let ep = active;
     let session = Arc::new(ledger.open(ep.id, &user, ip)?);
     let process = async {
         if let Some(request) = mieru {
@@ -220,7 +223,7 @@ pub(crate) async fn transfer(
     }
 }
 
-pub(crate) async fn relay(
+async fn relay(
     io: impl AsyncRead + AsyncWrite + Unpin,
     remote: TcpStream,
     session: &Session,
@@ -243,7 +246,7 @@ impl Drop for SessionGuard {
 
 async fn anytls_streams(
     io: BoxTransport,
-    ep: Arc<Endpoint>,
+    ep: Arc<crate::runtime::Active>,
     user: Arc<User>,
     session: Arc<Session>,
 ) -> Result<()> {
@@ -284,7 +287,7 @@ async fn anytls_streams(
 // A VLESS association has one destination. Trojan carries a fresh target on each frame.
 async fn datagrams(
     mut io: BoxTransport,
-    ep: &Endpoint,
+    ep: &crate::runtime::Active,
     user: &User,
     session: &Session,
     vless: bool,
