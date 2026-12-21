@@ -136,6 +136,35 @@ pub async fn udp(action: &Action, addr: SocketAddr) -> Result<UdpSocket> {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bind_loopback() {
+        let route = Action::Route {
+            protocol: Protocol::Direct,
+            settings: Settings {
+                bind_interface: Some("lo".into()),
+                ..Default::default()
+            },
+        };
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tcp(&route, "127.0.0.1", server.local_addr().unwrap().port())
+            .await
+            .unwrap();
+        assert_eq!(
+            socket2::SockRef::from(&stream).device().unwrap().unwrap(),
+            b"lo"
+        );
+        let recv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let send = udp(&route, recv.local_addr().unwrap()).await.unwrap();
+        assert_eq!(
+            socket2::SockRef::from(&send).device().unwrap().unwrap(),
+            b"lo"
+        );
+        send.send(b"udp").await.unwrap();
+        let mut buf = [0; 3];
+        recv.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"udp");
+    }
     #[tokio::test]
     async fn no_interface_fallback() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();

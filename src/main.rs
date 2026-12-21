@@ -1,0 +1,92 @@
+use anyhow::{Context, Result};
+use micloud_node::{machine::Machine, runtime::Runtime};
+use std::{env, path::PathBuf, time::Duration};
+use tokio::{
+    sync::{mpsc, watch},
+    time::{Instant, sleep},
+};
+
+#[cfg(unix)]
+async fn shutdown() {
+    let mut term =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+    tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+}
+#[cfg(not(unix))]
+async fn shutdown() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() -> Result<()> {
+    let var = |k| env::var(k).with_context(|| format!("missing {k}"));
+    let machine = Machine::new(
+        var("MICLOUD_MACHINE_ID")?.parse()?,
+        &var("MICLOUD_GATEWAY")?,
+        var("MICLOUD_TOKEN")?,
+    )?;
+    let trust = env::var("MICLOUD_TRUSTED_PROXIES")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::parse)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut runtime = Runtime::new(
+        env::var("MICLOUD_BIND")
+            .unwrap_or_else(|_| "0.0.0.0".into())
+            .parse()?,
+        trust,
+    )?;
+    let spool = PathBuf::from(env::var("MICLOUD_STATE").unwrap_or_else(|_| "micloud-state".into()));
+    let (tx, mut events) = mpsc::channel(1);
+    let monitor = machine.clone();
+    tokio::spawn(async move { monitor.monitor(tx).await });
+    let (active, rx) = watch::channel(Vec::<u32>::new());
+    let (finish, mut done) = tokio::sync::oneshot::channel::<()>();
+    let gateway = machine.clone();
+    let ledger = runtime.ledger.clone();
+    let reports = tokio::spawn(async move {
+        loop {
+            let stopped =
+                tokio::select! {_=sleep(Duration::from_secs(30))=>false,_=&mut done=>true};
+            let ids = rx.borrow().clone();
+            if let Err(err) = ledger.flush(&gateway, &ids, &spool).await {
+                eprintln!("billing: {err}")
+            }
+            if stopped {
+                break;
+            }
+        }
+    });
+    let mut last = Instant::now();
+    let stop = shutdown();
+    tokio::pin!(stop);
+    loop {
+        let result = tokio::select! {_= &mut stop=>break, r=machine.snapshot()=>r};
+        let applied = match result {
+            Ok(s) => runtime.apply(s).await,
+            Err(e) => Err(e),
+        };
+        let delay = match applied {
+            Ok(()) => {
+                last = Instant::now();
+                active.send_replace(runtime.ids());
+                60
+            }
+            Err(err) => {
+                eprintln!("configuration: {err:#}");
+                if last.elapsed() > Duration::from_secs(180) {
+                    runtime.stop();
+                    active.send_replace(Vec::new());
+                }
+                10
+            }
+        };
+        tokio::select! {_= &mut stop=>break,_=sleep(Duration::from_secs(delay))=>{},Some(())=events.recv()=>{}}
+    }
+    runtime.stop();
+    let _ = finish.send(());
+    reports.await?;
+    Ok(())
+}

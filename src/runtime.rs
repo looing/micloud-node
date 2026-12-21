@@ -1,0 +1,231 @@
+use crate::{
+    accounting::Ledger,
+    inbound,
+    machine::{Config, Snapshot},
+    policy::User,
+};
+use anyhow::{Context, Result, ensure};
+use ipnet::IpNet;
+use sha2::{Digest, Sha224};
+use std::{collections::HashMap, net::IpAddr, sync::Arc};
+use tokio::{
+    net::TcpListener,
+    sync::watch,
+    task::{JoinHandle, JoinSet},
+};
+use tokio_rustls::TlsAcceptor;
+
+#[derive(Default, PartialEq)]
+pub(crate) struct Accounts {
+    pub by_id: HashMap<u64, Arc<User>>,
+    pub vless: HashMap<[u8; 16], u64>,
+    pub trojan: HashMap<[u8; 56], u64>,
+    pub anytls: HashMap<[u8; 32], u64>,
+}
+impl Accounts {
+    fn build(users: Vec<User>, configs: &[&Config]) -> Result<Self> {
+        let mut index = Self::default();
+        let needs = |name: &str| configs.iter().any(|c| c.protocol == name);
+        let (vless, trojan, anytls) = (needs("vless"), needs("trojan"), needs("anytls"));
+        for user in users {
+            if vless {
+                let id = uuid::Uuid::parse_str(&user.uuid).context("invalid VLESS credential")?;
+                ensure!(
+                    index.vless.insert(*id.as_bytes(), user.id).is_none(),
+                    "duplicate UUID"
+                )
+            }
+            if trojan {
+                let key = format!("{:x}", Sha224::digest(user.uuid.as_bytes()));
+                index.trojan.insert(key.as_bytes().try_into()?, user.id);
+            }
+            if anytls {
+                index
+                    .anytls
+                    .insert(anytls::password_digest(&user.uuid), user.id);
+            }
+            index.by_id.insert(user.id, Arc::new(user));
+        }
+        Ok(index)
+    }
+}
+
+pub(crate) struct Endpoint {
+    pub id: u32,
+    pub config: Config,
+    pub accounts: Arc<Accounts>,
+    pub tls: Option<TlsAcceptor>,
+    pub trust: Arc<Vec<IpNet>>,
+    pub expect_proxy: bool,
+    pub padding: String,
+}
+
+impl Endpoint {
+    fn build(id: u32, c: Config, accounts: Arc<Accounts>, trust: Arc<Vec<IpNet>>) -> Result<Self> {
+        ensure!(
+            matches!(c.protocol.as_str(), "trojan" | "anytls" | "vless"),
+            "unsupported protocol {}",
+            c.protocol
+        );
+        ensure!(
+            matches!(c.network.as_str(), "" | "tcp" | "raw")
+                && c.flow.is_empty()
+                && c.decryption.is_empty()
+                && c.tls <= 1
+                && c.multiplex.is_none(),
+            "unsupported transport"
+        );
+        ensure!(
+            c.tls_settings["ech"]["enabled"] != true
+                && c.transport["realIp"]["mode"]
+                    .as_str()
+                    .is_none_or(|m| m == "peer"),
+            "unsupported TLS or IP policy"
+        );
+        let expect_proxy = c.transport["acceptProxyProtocol"] == true;
+        ensure!(
+            !expect_proxy || !trust.is_empty(),
+            "PROXY protocol requires trusted sources"
+        );
+        let tls = if c.tls == 1 || c.protocol != "vless" {
+            let cert = c.cert_config.as_ref().context("missing TLS certificate")?;
+            ensure!(cert.cert_mode == "content", "expected pushed certificate");
+            let chain = rustls_pemfile::certs(&mut cert.cert_content.as_bytes())
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let key = rustls_pemfile::private_key(&mut cert.key_content.as_bytes())?
+                .context("missing key")?;
+            // Keep the same ring provider as reqwest on both Windows and Linux.
+            // Rustls deprecates this provider for its lack of post-quantum key exchange.
+            #[allow(deprecated)]
+            let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(chain, key)?;
+            Some(TlsAcceptor::from(Arc::new(server)))
+        } else {
+            None
+        };
+        let padding = c.padding_scheme.join("\n");
+        if !padding.is_empty() {
+            ensure!(
+                anytls::PaddingFactory::new(padding.as_bytes()).is_some(),
+                "invalid padding"
+            )
+        }
+        Ok(Self {
+            id,
+            config: c,
+            accounts,
+            tls,
+            trust,
+            expect_proxy,
+            padding,
+        })
+    }
+}
+
+struct Listener {
+    policy: watch::Sender<Arc<Endpoint>>,
+    handle: JoinHandle<()>,
+}
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+pub struct Runtime {
+    bind: IpAddr,
+    trust: Arc<Vec<IpNet>>,
+    pub ledger: Ledger,
+    listeners: HashMap<u16, Listener>,
+}
+impl Runtime {
+    pub fn new(bind: IpAddr, trust: Vec<IpNet>) -> Result<Self> {
+        ensure!(
+            trust.iter().all(|n| n.prefix_len() > 0),
+            "cannot trust all sources"
+        );
+        Ok(Self {
+            bind,
+            trust: Arc::new(trust),
+            ledger: Ledger::default(),
+            listeners: HashMap::new(),
+        })
+    }
+    pub fn stop(&mut self) {
+        self.listeners.clear()
+    }
+    pub fn ids(&self) -> Vec<u32> {
+        self.listeners
+            .values()
+            .map(|l| l.policy.borrow().id)
+            .collect()
+    }
+    pub async fn apply(&mut self, mut snap: Snapshot) -> Result<()> {
+        snap.validate(snap.machine_id)?;
+        let mut accounts = HashMap::new();
+        for (set, users) in snap.users {
+            let configs = snap
+                .nodes
+                .iter()
+                .filter(|n| n.user_set == set)
+                .map(|n| &n.config)
+                .collect::<Vec<_>>();
+            accounts.insert(set, Arc::new(Accounts::build(users, &configs)?));
+        }
+        let mut prepared = HashMap::new();
+        for node in snap.nodes {
+            let port = node.config.server_port;
+            let ep = Endpoint::build(
+                node.id,
+                node.config,
+                accounts[&node.user_set].clone(),
+                self.trust.clone(),
+            )
+            .with_context(|| format!("node {}", node.id))?;
+            let new = if self.listeners.contains_key(&port) {
+                None
+            } else {
+                Some(TcpListener::bind((self.bind, port)).await?)
+            };
+            prepared.insert(port, (Arc::new(ep), new));
+        }
+        // Bind every new port before retiring any of the active listeners.
+        self.listeners.retain(|port, _| prepared.contains_key(port));
+        for (port, (endpoint, new)) in prepared {
+            if let Some(listener) = new {
+                let (policy, rx) = watch::channel(endpoint);
+                let ledger = self.ledger.clone();
+                let handle = tokio::spawn(async move {
+                    let mut clients = JoinSet::new();
+                    loop {
+                        tokio::select! {
+                            incoming=listener.accept()=>match incoming{
+                                Ok((socket,_))=>{clients.spawn(inbound::serve(socket,rx.clone(),ledger.clone()));}
+                                Err(_)=>tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+                            },
+                            _=clients.join_next(),if !clients.is_empty()=>{}
+                        }
+                    }
+                });
+                self.listeners.insert(port, Listener { policy, handle });
+            } else {
+                let listener = &self.listeners[&port];
+                listener.policy.send_if_modified(|old| {
+                    if old.id == endpoint.id
+                        && old.config == endpoint.config
+                        && old.accounts == endpoint.accounts
+                    {
+                        return false;
+                    }
+                    *old = endpoint;
+                    true
+                });
+            }
+        }
+        Ok(())
+    }
+}

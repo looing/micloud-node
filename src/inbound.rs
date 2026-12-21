@@ -1,0 +1,307 @@
+use crate::{
+    accounting::{Ledger, Session},
+    outbound,
+    policy::{self, Action, Network, User},
+    proxy_protocol,
+    runtime::Endpoint,
+};
+use anyhow::{Context, Result, bail, ensure};
+use anytls::BoxTransport;
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpStream, lookup_host},
+    sync::{RwLock, watch},
+    task::JoinSet,
+    time::timeout,
+};
+
+const HANDSHAKE: Duration = Duration::from_secs(12);
+
+pub async fn serve(
+    mut socket: TcpStream,
+    mut changes: watch::Receiver<Arc<Endpoint>>,
+    ledger: Ledger,
+) -> Result<()> {
+    let ep = changes.borrow_and_update().clone();
+    let (mut stream, user, ip) = timeout(HANDSHAKE, async {
+        let mut ip = socket.peer_addr()?.ip().to_canonical();
+        if ep.expect_proxy || proxy_protocol::trusted(ip, &ep.trust) {
+            ip = proxy_protocol::source(&mut socket, ip, &ep.trust).await?;
+        }
+        let mut io: BoxTransport = if let Some(tls) = &ep.tls {
+            Box::new(tls.accept(socket).await?)
+        } else {
+            Box::new(socket)
+        };
+        let user = authenticate(&mut io, &ep).await?;
+        Ok::<_, anyhow::Error>((io, user, ip))
+    })
+    .await??;
+    let session = Arc::new(ledger.open(ep.id, &user, ip)?);
+    let process = async {
+        if ep.config.protocol == "anytls" {
+            return anytls_streams(stream, ep.clone(), user.clone(), session).await;
+        }
+        let vless = ep.config.protocol == "vless";
+        let (cmd, host, port) = timeout(HANDSHAKE, async {
+            let cmd = stream.read_u8().await?;
+            let (host, port) = target(&mut stream, vless).await?;
+            if !vless {
+                ensure!(stream.read_u16().await? == 0x0d0a, "missing delimiter")
+            }
+            Ok::<_, anyhow::Error>((cmd, host, port))
+        })
+        .await??;
+        let network = match (vless, cmd) {
+            (_, 1) => Network::Tcp,
+            (true, 2) | (false, 3) => Network::Udp,
+            _ => bail!("unsupported command"),
+        };
+        if network == Network::Udp {
+            if vless {
+                ensure!(
+                    !matches!(
+                        policy::decide(&ep.config.group_routes, &user, &host, network),
+                        Action::Reject
+                    ),
+                    "denied"
+                );
+                stream.write_all(&[0, 0]).await?;
+            }
+            return datagrams(stream, &ep, &user, &session, vless, host, port).await;
+        }
+        let action = policy::decide(&ep.config.group_routes, &user, &host, network);
+        let remote = outbound::tcp(action, &host, port).await?;
+        if vless {
+            stream.write_all(&[0, 0]).await?
+        }
+        relay(stream, remote, &session).await
+    };
+    tokio::pin!(process);
+    loop {
+        tokio::select! {
+            biased;
+            changed=changes.changed()=>{
+                changed?;
+                let new=changes.borrow_and_update();
+                ensure!(new.id==ep.id && new.config==ep.config && new.accounts.by_id.get(&user.id)==Some(&user),"authorization changed");
+            }
+            res=&mut process=>return res,
+        }
+    }
+}
+
+async fn authenticate(io: &mut BoxTransport, ep: &Endpoint) -> Result<Arc<User>> {
+    let accounts = &ep.accounts;
+    let uid = match ep.config.protocol.as_str() {
+        "vless" => {
+            ensure!(io.read_u8().await? == 0, "invalid version");
+            let mut key = [0; 16];
+            io.read_exact(&mut key).await?;
+            ensure!(io.read_u8().await? == 0, "unsupported extensions");
+            accounts.vless.get(&key)
+        }
+        "trojan" => {
+            let mut key = [0; 56];
+            io.read_exact(&mut key).await?;
+            ensure!(io.read_u16().await? == 0x0d0a, "invalid delimiter");
+            accounts.trojan.get(&key)
+        }
+        "anytls" => {
+            let mut key = [0; 32];
+            io.read_exact(&mut key).await?;
+            let uid = accounts.anytls.get(&key).context("invalid credentials")?;
+            let len = io.read_u16().await? as usize;
+            io.read_exact(&mut vec![0; len]).await?;
+            Some(uid)
+        }
+        _ => bail!("unsupported protocol"),
+    }
+    .context("invalid credentials")?;
+    Ok(accounts.by_id[uid].clone())
+}
+
+async fn target(s: &mut (impl AsyncRead + Unpin), vless: bool) -> Result<(String, u16)> {
+    let port = if vless { s.read_u16().await? } else { 0 };
+    let kind = s.read_u8().await?;
+    let host = match (vless, kind) {
+        (_, 1) => Ipv4Addr::from(s.read_u32().await?).to_string(),
+        (true, 3) | (false, 4) => Ipv6Addr::from(s.read_u128().await?).to_string(),
+        (true, 2) | (false, 3) => {
+            let n = s.read_u8().await? as usize;
+            let mut bytes = vec![0; n];
+            s.read_exact(&mut bytes).await?;
+            ensure!(
+                n > 0
+                    && bytes
+                        .iter()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(c)),
+                "invalid domain"
+            );
+            String::from_utf8(bytes)?
+        }
+        _ => bail!("invalid address type"),
+    };
+    let port = if vless { port } else { s.read_u16().await? };
+    ensure!(port > 0, "invalid port");
+    Ok((host, port))
+}
+
+async fn transfer(
+    mut from: impl AsyncRead + Unpin,
+    mut to: impl AsyncWrite + Unpin,
+    session: &Session,
+    direction: usize,
+) -> Result<()> {
+    let mut buf = vec![0; 8192];
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            to.shutdown().await?;
+            return Ok(());
+        }
+        session.pace(direction, n).await;
+        let mut off = 0;
+        while off < n {
+            let size = to.write(&buf[off..n]).await?;
+            ensure!(size != 0, "write zero");
+            session.record(direction, size);
+            off += size;
+        }
+        to.flush().await?;
+    }
+}
+
+async fn relay(
+    io: impl AsyncRead + AsyncWrite + Unpin,
+    remote: TcpStream,
+    session: &Session,
+) -> Result<()> {
+    let (rx, tx) = tokio::io::split(io);
+    let (rd, wr) = remote.into_split();
+    tokio::try_join!(transfer(rx, wr, session, 0), transfer(rd, tx, session, 1))?;
+    Ok(())
+}
+
+struct SessionGuard(Arc<anytls::Session>);
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let s = self.0.clone();
+        tokio::spawn(async move {
+            let _ = s.shutdown().await;
+        });
+    }
+}
+
+async fn anytls_streams(
+    io: BoxTransport,
+    ep: Arc<Endpoint>,
+    user: Arc<User>,
+    session: Arc<Session>,
+) -> Result<()> {
+    let pad = anytls::PaddingFactory::new(if ep.config.padding_scheme.is_empty() {
+        anytls::DEFAULT_SCHEME
+    } else {
+        ep.padding.as_bytes()
+    })
+    .context("invalid padding")?;
+    let mux = SessionGuard(anytls::Session::new_server(
+        ep.id as usize,
+        io,
+        Arc::new(RwLock::new(pad)),
+        256,
+        anytls::DEFAULT_MAX_SESSION_AGE,
+    ));
+    mux.0.run().await?;
+    let mut jobs = JoinSet::new();
+    loop {
+        tokio::select! {
+            result=mux.0.accept_stream()=>{
+                let mut stream=anytls::StreamIo::new(result?);
+                let (ep,user,session)=(ep.clone(),user.clone(),session.clone());
+                jobs.spawn(async move {
+                    let (host,port)=timeout(HANDSHAKE,target(&mut stream,false)).await??;
+                    let action=policy::decide(&ep.config.group_routes,&user,&host,Network::Tcp);
+                    match outbound::tcp(action,&host,port).await {
+                        Ok(remote)=>{stream.handshake_success().await?;relay(stream,remote,&session).await}
+                        Err(err)=>{stream.handshake_failure("unavailable").await?;Err(err)}
+                    }
+                });
+            }
+            _=jobs.join_next(),if !jobs.is_empty()=>{}
+        }
+    }
+}
+
+// A VLESS association has one destination. Trojan carries a fresh target on each frame.
+async fn datagrams(
+    mut io: BoxTransport,
+    ep: &Endpoint,
+    user: &User,
+    session: &Session,
+    vless: bool,
+    host: String,
+    port: u16,
+) -> Result<()> {
+    let mut socket = None;
+    let mut destination = None;
+    let mut buf = vec![0; 65535];
+    loop {
+        let (name, port, len) = timeout(Duration::from_secs(90), async {
+            let (name, p) = if vless {
+                (host.clone(), port)
+            } else {
+                target(&mut io, false).await?
+            };
+            let len = io.read_u16().await? as usize;
+            if !vless {
+                ensure!(io.read_u16().await? == 0x0d0a, "invalid UDP frame")
+            }
+            io.read_exact(&mut buf[..len]).await?;
+            Ok::<_, anyhow::Error>((name, p, len))
+        })
+        .await??;
+        let action = policy::decide(&ep.config.group_routes, user, &name, Network::Udp);
+        ensure!(!matches!(action, Action::Reject), "denied");
+        if destination.as_ref() != Some(&(name.clone(), port)) {
+            let addr = lookup_host((name.as_str(), port))
+                .await?
+                .next()
+                .context("no address")?;
+            socket = Some(outbound::udp(action, addr).await?);
+            destination = Some((name, port));
+        }
+        let socket = socket.as_ref().unwrap();
+        session.pace(0, len).await;
+        let n = socket.send(&buf[..len]).await?;
+        session.record(0, n);
+        let n = timeout(Duration::from_secs(15), socket.recv(&mut buf)).await??;
+        session.pace(1, n).await;
+        if !vless {
+            let peer = socket.peer_addr()?;
+            match peer.ip() {
+                IpAddr::V4(ip) => {
+                    io.write_u8(1).await?;
+                    io.write_all(&ip.octets()).await?
+                }
+                IpAddr::V6(ip) => {
+                    io.write_u8(4).await?;
+                    io.write_all(&ip.octets()).await?
+                }
+            }
+            io.write_u16(peer.port()).await?;
+        }
+        io.write_u16(n as u16).await?;
+        if !vless {
+            io.write_u16(0x0d0a).await?
+        }
+        io.write_all(&buf[..n]).await?;
+        io.flush().await?;
+        session.record(1, n);
+    }
+}

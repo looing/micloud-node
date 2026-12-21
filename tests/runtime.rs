@@ -1,0 +1,135 @@
+use micloud_node::{machine::Snapshot, proxy_protocol, runtime::Runtime};
+use serde_json::json;
+use sha2::{Digest, Sha224};
+use std::sync::Arc;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    time::{Duration, timeout},
+};
+
+const KEY: &str = "fa996406-1bb2-438b-85e3-2cd5c30e2393";
+
+fn snap(config: serde_json::Value, allow: bool) -> Snapshot {
+    let mut accounts = Vec::new();
+    if allow {
+        accounts.push(
+            json!({"id":11,"uuid":KEY,"speed_limit":0,"device_limit":1,"blocked_services":3}),
+        );
+    }
+    serde_json::from_value(json!({"machine_id":9,"nodes":[{"id":10,"user_set":10,"config":config}],"users":{"10":accounts}})).unwrap()
+}
+
+async fn unused() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn vless(port: u16, cmd: u8) -> Vec<u8> {
+    let mut data = vec![0];
+    data.extend(uuid::Uuid::parse_str(KEY).unwrap().as_bytes());
+    data.extend([0, cmd]);
+    data.extend(port.to_be_bytes());
+    data.extend([1, 127, 0, 0, 1]);
+    data
+}
+
+#[tokio::test]
+async fn vless_proxy_revoke_and_failed_reload() {
+    timeout(Duration::from_secs(5),async{
+        let port=unused().await;
+        let cfg=json!({"protocol":"vless","network":"tcp","server_port":port,"networkSettings":{"acceptProxyProtocol":true}});
+        let mut rt=Runtime::new("127.0.0.1".parse().unwrap(),vec!["127.0.0.1/32".parse().unwrap()]).unwrap();
+        rt.apply(snap(cfg.clone(),true)).await.unwrap();
+        let echo=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client=TcpStream::connect(("127.0.0.1",port)).await.unwrap();
+        let mut request=proxy_protocol::encode("192.0.2.55:1000".parse().unwrap(),client.peer_addr().unwrap(),false);
+        request.extend(vless(echo.local_addr().unwrap().port(),1));
+        request.extend(b"test");client.write_all(&request).await.unwrap();
+        let (mut remote,_)=echo.accept().await.unwrap();
+        let mut buf=[0;4];remote.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf,b"test");
+        assert!(rt.apply(snap(json!({"protocol":"vless","server_port":echo.local_addr().unwrap().port()}),true)).await.is_err());
+        remote.write_all(b"ok").await.unwrap();
+        client.read_exact(&mut buf).await.unwrap();assert_eq!(&buf,b"\0\0ok");
+        rt.apply(snap(cfg,false)).await.unwrap();
+        assert_eq!(client.read(&mut buf).await.unwrap_or(0),0);
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn vless_datagram_and_blocked_domain() {
+    timeout(Duration::from_secs(5), async {
+        let port = unused().await;
+        let forbidden_exit = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = json!({"protocol":"vless","network":"tcp","server_port":port,"group_routes":[{
+            "allUsers": true, "groupIds": [], "match":{"domain_suffix":["chatgpt.com"]},
+            "action":"route","protocol":"socks","settings":{"server":"127.0.0.1","server_port":forbidden_exit.local_addr().unwrap().port()}
+        }]});
+        let mut rt = Runtime::new("127.0.0.1".parse().unwrap(), vec![]).unwrap();
+        rt.apply(snap(cfg, true)).await.unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut msg = vless(udp.local_addr().unwrap().port(), 2);
+        msg.extend(b"\0\x03udp");
+        client.write_all(&msg).await.unwrap();
+        let mut buf = [0; 7];
+        let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
+        udp.send_to(&buf[..len], peer).await.unwrap();
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"\0\0\0\x03udp");
+        let mut denied = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut msg = vless(443, 1);
+        msg.truncate(msg.len() - 5);
+        let host = b"chatgpt.com";
+        msg.extend([2, host.len() as u8]);
+        msg.extend(host);
+        denied.write_all(&msg).await.unwrap();
+        assert_eq!(denied.read(&mut buf).await.unwrap_or(0), 0);
+        assert!(timeout(Duration::from_millis(50),forbidden_exit.accept()).await.is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn trojan_and_anytls_over_real_tls() {
+    for protocol in ["trojan", "anytls"] {
+        timeout(Duration::from_secs(8),async{
+            let cert=rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let port=unused().await;
+            let cfg=json!({"protocol":protocol,"server_port":port,"tls":1,"cert_config":{"cert_mode":"content","cert_content":cert.cert.pem(),"key_content":cert.key_pair.serialize_pem()}});
+            let mut rt=Runtime::new("127.0.0.1".parse().unwrap(),vec![]).unwrap();
+            rt.apply(snap(cfg,true)).await.unwrap();
+            let echo=TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut roots=rustls::RootCertStore::empty();roots.add(cert.cert.der().clone()).unwrap();
+            #[allow(deprecated)]
+            let client=rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+            let tls=tokio_rustls::TlsConnector::from(Arc::new(client));
+            let mut stream=tls.connect("localhost".try_into().unwrap(),TcpStream::connect(("127.0.0.1",port)).await.unwrap()).await.unwrap();
+            let mut address=vec![1,127,0,0,1];address.extend(echo.local_addr().unwrap().port().to_be_bytes());
+            let mut io:anytls::BoxTransport=if protocol=="trojan"{
+                stream.write_all(format!("{:x}\r\n\x01",Sha224::digest(KEY.as_bytes())).as_bytes()).await.unwrap();
+                stream.write_all(&address).await.unwrap();stream.write_all(b"\r\n").await.unwrap();
+                Box::new(stream)
+            }else{
+                let pad=anytls::PaddingFactory::new(anytls::DEFAULT_SCHEME).unwrap();
+                anytls::write_auth(&mut stream,KEY,&pad).await.unwrap();
+                let mux=anytls::Session::new_client(1,Box::new(stream),Arc::new(tokio::sync::RwLock::new(pad)),16,anytls::DEFAULT_MAX_SESSION_AGE);
+                mux.run().await.unwrap();
+                let mut sub=anytls::StreamIo::new(mux.open_stream().await.unwrap());
+                sub.write_all(&address).await.unwrap();
+                Box::new(sub)
+            };
+            io.write_all(b"ping").await.unwrap();io.flush().await.unwrap();
+            let (mut remote,_)=echo.accept().await.unwrap();
+            let mut data=[0;4];remote.read_exact(&mut data).await.unwrap();assert_eq!(&data,b"ping");
+            remote.write_all(b"pong").await.unwrap();
+            io.read_exact(&mut data).await.unwrap();assert_eq!(&data,b"pong");
+        }).await.unwrap();
+    }
+}

@@ -51,6 +51,12 @@ pub struct Config {
     #[serde(default)]
     pub tls: u8,
     #[serde(default)]
+    pub padding_scheme: Vec<String>,
+    #[serde(default, rename = "networkSettings")]
+    pub transport: Value,
+    #[serde(default)]
+    pub tls_settings: Value,
+    #[serde(default)]
     pub flow: String,
     #[serde(default)]
     pub decryption: String,

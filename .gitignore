@@ -1,4 +1,5 @@
 /target/
+/micloud-state/
 # Binaries
 /micloud-node
 /micloud-node-linux-*
