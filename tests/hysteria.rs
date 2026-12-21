@@ -1,0 +1,115 @@
+use anyhow::{Result, ensure};
+use bytes::Bytes;
+use micloud_node::{machine::Snapshot, runtime::Runtime};
+use serde_json::json;
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    net::{TcpListener, UdpSocket},
+    time::timeout,
+};
+
+async fn exchange(forward: bool) -> Result<()> {
+    let key = "a9179d3f-c863-4068-97e3-60efc6c02e7c";
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let ip = "127.0.0.1".parse::<std::net::IpAddr>()?;
+    let port = UdpSocket::bind((ip, 0)).await?.local_addr()?.port();
+    let cfg = json!({"protocol":"hysteria","server_port":port,"version":2,"cert_config":{"cert_mode":"content","cert_content":cert.cert.pem(),"key_content":cert.key_pair.serialize_pem()}});
+    let snapshot: Snapshot = serde_json::from_value(
+        json!({"machine_id":1,"nodes":[{"id":7,"user_set":7,"config":cfg}],"users":{"7":[{"id":19,"uuid":key,"speed_limit":0,"device_limit":1,"blocked_services":3}]}}),
+    )?;
+    let mut rt = Runtime::new(
+        ip,
+        if forward {
+            vec!["127.0.0.1/32".parse()?]
+        } else {
+            vec![]
+        },
+    )?;
+    rt.apply(snapshot).await?;
+    let mut entry = Runtime::new(ip, vec![])?;
+    let connect = if forward {
+        let ingress = UdpSocket::bind((ip, 0)).await?.local_addr()?.port();
+        entry.apply(serde_json::from_value(json!({"machine_id":2,"nodes":[],"users":{},"forwards":[{"id":8,"listen":ingress,"host":"127.0.0.1","port":port,"udp":true}]}))?).await?;
+        ingress
+    } else {
+        port
+    };
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone())?;
+    #[allow(deprecated)]
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut client = quinn::Endpoint::client((ip, 0).into())?;
+    client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls)?,
+    )));
+    let conn = client.connect((ip, connect).into(), "localhost")?.await?;
+    let (mut driver, mut requests) =
+        h3::client::new(h3_quinn::Connection::new(conn.clone())).await?;
+    let job = tokio::spawn(async move { driver.wait_idle().await });
+    let mut auth = requests
+        .send_request(
+            http::Request::post("https://hysteria/auth")
+                .header("Hysteria-Auth", key)
+                .header("Hysteria-CC-RX", "0")
+                .body(())?,
+        )
+        .await?;
+    auth.finish().await?;
+    let response = auth.recv_response().await?;
+    assert_eq!(response.status().as_u16(), 233);
+    assert_eq!(response.headers()["hysteria-udp"], "true");
+    let echo = TcpListener::bind((ip, 0)).await?;
+    let addr = echo.local_addr()?.to_string();
+    let (mut send, mut recv) = conn.open_bi().await?;
+    send.write_all(&[0x44, 1, addr.len() as u8]).await?;
+    send.write_all(addr.as_bytes()).await?;
+    send.write_all(b"\x00ping").await?;
+    let (mut tcp, _) = echo.accept().await?;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut data = [0; 7];
+    tcp.read_exact(&mut data[..4]).await?;
+    assert_eq!(&data[..4], b"ping");
+    tcp.write_all(b"pong").await?;
+    recv.read_exact(&mut data).await?;
+    assert_eq!(&data, b"\x00\x00\x00pong");
+
+    let sock = UdpSocket::bind((ip, 0)).await?;
+    let addr = sock.local_addr()?.to_string();
+    for part in [1, 0] {
+        let mut packet = vec![0, 0, 0, 5, 0, 1, part, 2, addr.len() as u8];
+        packet.extend(addr.as_bytes());
+        packet.extend(if part == 0 { b"pi" } else { b"ng" });
+        conn.send_datagram(Bytes::from(packet))?;
+    }
+    let (len, peer) = sock.recv_from(&mut data).await?;
+    assert_eq!(&data[..len], b"ping");
+    sock.send_to(b"pong", peer).await?;
+    let reply = conn.read_datagram().await?;
+    ensure!(
+        reply[0..4] == [0, 0, 0, 5] && reply.ends_with(b"pong"),
+        "invalid relay"
+    );
+    let (mut block, mut result) = conn.open_bi().await?;
+    let host = b"chatgpt.com:443";
+    block.write_all(&[0x44, 1, host.len() as u8]).await?;
+    block.write_all(host).await?;
+    block.write_all(&[0]).await?;
+    result.read_exact(&mut data[..3]).await?;
+    assert_eq!(data[0], 1);
+    conn.close(0u32.into(), b"test complete");
+    job.abort();
+    Ok(())
+}
+#[tokio::test]
+async fn direct_and_forwarded_quic() -> Result<()> {
+    for via in [false, true] {
+        timeout(Duration::from_secs(12), exchange(via)).await??;
+    }
+    Ok(())
+}

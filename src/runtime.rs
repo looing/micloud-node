@@ -26,7 +26,11 @@ impl Accounts {
     fn build(users: Vec<User>, configs: &[&Config]) -> Result<Self> {
         let mut index = Self::default();
         let needs = |name: &str| configs.iter().any(|c| c.protocol == name);
-        let (vless, trojan, anytls) = (needs("vless"), needs("trojan"), needs("anytls"));
+        let (vless, trojan, anytls) = (
+            needs("vless"),
+            needs("trojan"),
+            needs("anytls") || needs("hysteria"),
+        );
         for user in users {
             if vless {
                 let id = uuid::Uuid::parse_str(&user.uuid).context("invalid VLESS credential")?;
@@ -63,7 +67,10 @@ pub(crate) struct Endpoint {
 impl Endpoint {
     fn build(id: u32, c: Config, accounts: Arc<Accounts>, trust: Arc<Vec<IpNet>>) -> Result<Self> {
         ensure!(
-            matches!(c.protocol.as_str(), "trojan" | "anytls" | "vless"),
+            matches!(
+                c.protocol.as_str(),
+                "trojan" | "anytls" | "vless" | "hysteria"
+            ),
             "unsupported protocol {}",
             c.protocol
         );
@@ -82,6 +89,12 @@ impl Endpoint {
                     .is_none_or(|m| m == "peer"),
             "unsupported TLS or IP policy"
         );
+        if c.protocol == "hysteria" {
+            ensure!(
+                c.version == 2 && c.obfs.is_empty(),
+                "expected Hysteria 2 without obfuscation"
+            );
+        }
         let expect_proxy = c.transport["acceptProxyProtocol"] == true;
         ensure!(
             !expect_proxy || !trust.is_empty(),
@@ -140,7 +153,7 @@ pub struct Runtime {
     bind: IpAddr,
     trust: Arc<Vec<IpNet>>,
     pub ledger: Ledger,
-    listeners: HashMap<u16, Listener>,
+    listeners: HashMap<(u16, bool), Listener>,
     forwards: crate::forward::Forwards,
 }
 impl Runtime {
@@ -179,6 +192,10 @@ impl Runtime {
                 .collect::<Vec<_>>();
             accounts.insert(set, Arc::new(Accounts::build(users, &configs)?));
         }
+        enum Bound {
+            Tcp(TcpListener),
+            Quic(crate::hysteria::Server),
+        }
         let mut prepared = HashMap::new();
         for node in snap.nodes {
             let port = node.config.server_port;
@@ -189,12 +206,20 @@ impl Runtime {
                 self.trust.clone(),
             )
             .with_context(|| format!("node {}", node.id))?;
-            let new = if self.listeners.contains_key(&port) {
+            let quic = ep.config.protocol == "hysteria";
+            let new = if self.listeners.contains_key(&(port, quic)) {
                 None
             } else {
-                Some(TcpListener::bind((self.bind, port)).await?)
+                if quic {
+                    Some(Bound::Quic(crate::hysteria::Server::bind(
+                        (self.bind, port).into(),
+                        &ep,
+                    )?))
+                } else {
+                    Some(Bound::Tcp(TcpListener::bind((self.bind, port)).await?))
+                }
             };
-            prepared.insert(port, (Arc::new(ep), new));
+            prepared.insert((port, quic), (Arc::new(ep), new));
         }
         self.forwards.apply(self.bind, snap.forwards).await?;
         // Bind every new port before retiring any of the active listeners.
@@ -203,18 +228,21 @@ impl Runtime {
             if let Some(listener) = new {
                 let (policy, rx) = watch::channel(endpoint);
                 let ledger = self.ledger.clone();
-                let handle = tokio::spawn(async move {
-                    let mut clients = JoinSet::new();
-                    loop {
-                        tokio::select! {
-                            incoming=listener.accept()=>match incoming{
-                                Ok((socket,_))=>{clients.spawn(inbound::serve(socket,rx.clone(),ledger.clone()));}
-                                Err(_)=>tokio::time::sleep(std::time::Duration::from_millis(200)).await,
-                            },
-                            _=clients.join_next(),if !clients.is_empty()=>{}
+                let handle = match listener {
+                    Bound::Quic(server) => tokio::spawn(server.run(rx, ledger)),
+                    Bound::Tcp(listener) => tokio::spawn(async move {
+                        let mut clients = JoinSet::new();
+                        loop {
+                            tokio::select! {
+                                incoming=listener.accept()=>match incoming{
+                                    Ok((socket,_))=>{clients.spawn(inbound::serve(socket,rx.clone(),ledger.clone()));}
+                                    Err(_)=>tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+                                },
+                                _=clients.join_next(),if !clients.is_empty()=>{}
+                            }
                         }
-                    }
-                });
+                    }),
+                };
                 self.listeners.insert(port, Listener { policy, handle });
             } else {
                 let listener = &self.listeners[&port];

@@ -45,6 +45,10 @@ pub struct Node {
 #[derive(Deserialize, Clone, PartialEq)]
 pub struct Config {
     pub protocol: String,
+    #[serde(default)]
+    pub version: u8,
+    #[serde(default)]
+    pub obfs: String,
     pub server_port: u16,
     #[serde(default)]
     pub group_routes: Vec<Rule>,

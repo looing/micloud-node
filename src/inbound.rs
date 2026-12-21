@@ -152,7 +152,7 @@ async fn target(s: &mut (impl AsyncRead + Unpin), vless: bool) -> Result<(String
     Ok((host, port))
 }
 
-async fn transfer(
+pub(crate) async fn transfer(
     mut from: impl AsyncRead + Unpin,
     mut to: impl AsyncWrite + Unpin,
     session: &Session,
