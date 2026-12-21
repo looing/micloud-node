@@ -38,6 +38,31 @@ struct Socket {
     origins: Mutex<HashMap<SocketAddr, (IpAddr, Instant)>>,
 }
 
+// UDP GRO can place several datagrams from one relay in a single buffer.
+// Every datagram has its own PROXY header. Quinn splits the compacted buffer
+// by stride, so only the final segment may have a shorter payload.
+fn strip_proxy(buf: &mut [u8], stride: usize) -> Option<(IpAddr, usize, usize)> {
+    if stride == 0 {
+        return None;
+    }
+    let (source, header) = proxy_protocol::parse(&buf[..stride.min(buf.len())], true).ok()?;
+    let payload_stride = stride.checked_sub(header)?;
+    let mut written = 0;
+    for start in (0..buf.len()).step_by(stride) {
+        let end = (start + stride).min(buf.len());
+        if start > 0 && proxy_protocol::parse(&buf[start..end], true).ok()? != (source, header) {
+            return None;
+        }
+        let payload = start + header;
+        if payload >= end {
+            return None;
+        }
+        buf.copy_within(payload..end, written);
+        written += end - payload;
+    }
+    Some((source.ip().to_canonical(), written, payload_stride))
+}
+
 // Keep the transport peer for QUIC replies. Only accounting consumes the forwarded IP.
 impl AsyncUdpSocket for Socket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -48,6 +73,9 @@ impl AsyncUdpSocket for Socket {
     }
     fn try_send(&self, t: &Transmit) -> io::Result<()> {
         self.udp.try_send(t)
+    }
+    fn max_receive_segments(&self) -> usize {
+        self.udp.max_receive_segments()
     }
     fn max_transmit_segments(&self) -> usize {
         self.udp.max_transmit_segments()
@@ -63,23 +91,19 @@ impl AsyncUdpSocket for Socket {
             if !proxy_protocol::trusted(m.addr.ip(), &self.trust) {
                 continue;
             }
-            let len = m.len;
+            let parsed = strip_proxy(&mut buf[..m.len], m.stride);
             m.len = 0;
             m.stride = 1;
-            let Ok((src, off)) = proxy_protocol::parse(&buf[..len], true) else {
+            let Some((ip, len, stride)) = parsed else {
                 continue;
             };
-            if off == len {
-                continue;
-            }
             let mut origins = self.origins.lock().unwrap();
             if origins.len() >= 65536 && !origins.contains_key(&m.addr) {
                 continue;
             }
-            origins.insert(m.addr, (src.ip().to_canonical(), Instant::now()));
-            buf.copy_within(off..len, 0);
-            m.len = len - off;
-            m.stride = m.len;
+            origins.insert(m.addr, (ip, Instant::now()));
+            m.len = len;
+            m.stride = stride;
         }
         Poll::Ready(Ok(n))
     }
@@ -135,6 +159,9 @@ impl Server {
                     let addr=incoming.remote_address();
                     let source=if proxy_protocol::trusted(addr.ip(),&self.socket.trust){
                         let Some((ip,_))=self.socket.origins.lock().unwrap().get(&addr).copied() else{continue};ip
+                    }else if rx.borrow().expect_proxy {
+                        incoming.ignore();
+                        continue;
                     }else{addr.ip()};
                     clients.spawn(accept(incoming,source,rx.clone(),ledger.clone()));
                 }
@@ -389,6 +416,50 @@ async fn udp_peer(
                 session.record(1,n);
             }
             _=sleep(Duration::from_secs(60))=>return Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwarded_gro_preserves_datagram_boundaries() {
+        for addr in ["192.0.2.5:5001", "[2001:db8::2]:5001"] {
+            let peer: SocketAddr = addr.parse().unwrap();
+            let header = proxy_protocol::encode(peer, peer, true);
+            let stride = header.len() + 4;
+            for data in [b"abcd".as_slice(), b"abcdefgh", b"abcdefghij"] {
+                let mut buf = Vec::new();
+                for piece in data.chunks(4) {
+                    buf.extend(&header);
+                    buf.extend(piece);
+                }
+                let (ip, len, step) = strip_proxy(&mut buf, stride).unwrap();
+                assert_eq!((ip, len, step), (peer.ip(), data.len(), 4));
+                assert_eq!(&buf[..len], data);
+            }
+        }
+    }
+
+    #[test]
+    fn reject_invalid_or_mixed_udp_segments() {
+        let source = "192.0.2.5:5001".parse().unwrap();
+        let other = "192.0.2.6:5002".parse().unwrap();
+        let header = proxy_protocol::encode(source, source, true);
+        let mut first = header.clone();
+        first.extend(b"xx");
+        let stride = first.len();
+        assert!(strip_proxy(&mut first, 0).is_none());
+        for tail in [
+            vec![0; stride],
+            header.clone(),
+            header[..16].to_vec(),
+            [proxy_protocol::encode(other, source, true), vec![1, 2]].concat(),
+        ] {
+            let mut mixed = [first.clone(), tail].concat();
+            assert!(strip_proxy(&mut mixed, stride).is_none());
         }
     }
 }

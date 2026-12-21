@@ -14,18 +14,22 @@ async fn exchange(forward: bool) -> Result<()> {
     let ip = "127.0.0.1".parse::<std::net::IpAddr>()?;
     let port = UdpSocket::bind((ip, 0)).await?.local_addr()?.port();
     let cfg = json!({"protocol":"hysteria","server_port":port,"version":2,"cert_config":{"cert_mode":"content","cert_content":cert.cert.pem(),"key_content":cert.key_pair.serialize_pem()}});
-    let snapshot: Snapshot = serde_json::from_value(
-        json!({"machine_id":1,"nodes":[{"id":7,"user_set":7,"config":cfg}],"users":{"7":[{"id":19,"uuid":key,"speed_limit":0,"device_limit":1,"blocked_services":3}]}}),
-    )?;
-    let mut rt = Runtime::new(
-        ip,
-        if forward {
-            vec!["127.0.0.1/32".parse()?]
-        } else {
-            vec![]
-        },
-    )?;
-    rt.apply(snapshot).await?;
+    let snapshot = |relay_only: bool| -> Result<Snapshot> {
+        let mut config = cfg.clone();
+        config["networkSettings"] = json!({"acceptProxyProtocol": relay_only});
+        Ok(serde_json::from_value(json!({
+            "machine_id":1,
+            "nodes":[{"id":7,"user_set":7,"config":config}],
+            "users":{"7":[{"id":19,"uuid":key,"speed_limit":0,"device_limit":1,"blocked_services":3}]}
+        }))?)
+    };
+    let trusted = if forward {
+        "127.0.0.1/32"
+    } else {
+        "192.0.2.5/32"
+    };
+    let mut rt = Runtime::new(ip, vec![trusted.parse()?])?;
+    rt.apply(snapshot(true)?).await?;
     let mut entry = Runtime::new(ip, vec![])?;
     let connect = if forward {
         let ingress = UdpSocket::bind((ip, 0)).await?.local_addr()?.port();
@@ -48,6 +52,16 @@ async fn exchange(forward: bool) -> Result<()> {
     client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls)?,
     )));
+    if !forward {
+        // A direct connection is allowed only after the policy changes.
+        let handshake = client.connect((ip, connect).into(), "localhost")?;
+        assert!(
+            timeout(Duration::from_millis(500), handshake)
+                .await
+                .is_err()
+        );
+        rt.apply(snapshot(false)?).await?;
+    }
     let conn = client.connect((ip, connect).into(), "localhost")?.await?;
     let (mut driver, mut requests) =
         h3::client::new(h3_quinn::Connection::new(conn.clone())).await?;
