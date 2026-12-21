@@ -19,6 +19,10 @@ async fn shutdown() {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
+    if env::args().nth(1).as_deref() == Some("--version") {
+        println!("micloud-node-rs {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let var = |k| env::var(k).with_context(|| format!("missing {k}"));
     let machine = Machine::new(
         var("MICLOUD_MACHINE_ID")?.parse()?,

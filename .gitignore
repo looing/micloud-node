@@ -1,5 +1,6 @@
 /target/
 /micloud-state/
+/micloud-node-rs-linux-*.tar.gz
 # Binaries
 /micloud-node
 /micloud-node-linux-*
