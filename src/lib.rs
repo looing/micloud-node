@@ -7,5 +7,6 @@ pub mod machine;
 pub mod outbound;
 pub mod policy;
 pub mod proxy_protocol;
+mod reality;
 pub mod runtime;
 mod vmess;

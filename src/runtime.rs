@@ -63,6 +63,7 @@ pub(crate) struct Endpoint {
     pub config: Config,
     pub accounts: Arc<Accounts>,
     pub tls: Option<TlsAcceptor>,
+    pub reality: Option<crate::reality::Reality>,
     pub trust: Arc<Vec<IpNet>>,
     pub expect_proxy: bool,
     pub padding: String,
@@ -80,9 +81,10 @@ impl Endpoint {
         );
         ensure!(
             matches!(c.network.as_str(), "" | "tcp" | "raw")
-                && c.flow.is_empty()
+                && (c.flow.is_empty()
+                    || (c.protocol == "vless" && c.tls != 0 && c.flow == "xtls-rprx-vision"))
                 && c.decryption.is_empty()
-                && c.tls <= 1
+                && (c.tls <= 1 || (c.protocol == "vless" && c.tls == 2))
                 && c.multiplex.is_none(),
             "unsupported transport"
         );
@@ -104,6 +106,11 @@ impl Endpoint {
             !expect_proxy || !trust.is_empty(),
             "PROXY protocol requires trusted sources"
         );
+        let reality = if c.tls == 2 {
+            Some(crate::reality::Reality::new(&c.tls_settings)?)
+        } else {
+            None
+        };
         let tls = if c.tls == 1 || !matches!(c.protocol.as_str(), "vless" | "vmess") {
             let cert = c.cert_config.as_ref().context("missing TLS certificate")?;
             ensure!(cert.cert_mode == "content", "expected pushed certificate");
@@ -136,6 +143,7 @@ impl Endpoint {
             config: c,
             accounts,
             tls,
+            reality,
             trust,
             expect_proxy,
             padding,
@@ -242,7 +250,11 @@ impl Runtime {
                                     Ok((socket,_))=>{clients.spawn(inbound::serve(socket,rx.clone(),ledger.clone()));}
                                     Err(_)=>tokio::time::sleep(std::time::Duration::from_millis(200)).await,
                                 },
-                                _=clients.join_next(),if !clients.is_empty()=>{}
+                                result=clients.join_next(),if !clients.is_empty()=>{
+                                    #[cfg(feature="interop")]
+                                    if let Some(Ok(Err(err)))=result{eprintln!("interop: {err:#}");}
+                                    #[cfg(not(feature="interop"))] let _=result;
+                                }
                             }
                         }
                     }),

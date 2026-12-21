@@ -20,6 +20,7 @@ func check(err error) {
 	}
 }
 func main() {
+	realityTest()
 	for _, security := range []string{"aes-128-gcm", "chacha20-poly1305"} {
 		client, err := vmess.NewClient(os.Args[1], security, 0, vmess.ClientWithGlobalPadding())
 		check(err)

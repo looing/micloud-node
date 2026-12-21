@@ -39,7 +39,9 @@ sha3 = "0.10"
 crc32fast = "1"
 hmac = "0.12"
 
-[dev-dependencies]
+base64 = "0.22"
+x25519-dalek = {version="2",features=["static_secrets"]}
+hkdf = "0.12"
 rcgen = "0.13"
 
 [profile.release]

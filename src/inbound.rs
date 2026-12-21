@@ -28,12 +28,22 @@ pub async fn serve(
     ledger: Ledger,
 ) -> Result<()> {
     let ep = changes.borrow_and_update().clone();
+    let direct = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (mut stream, user, ip, vmess) = timeout(HANDSHAKE, async {
         let mut ip = socket.peer_addr()?.ip().to_canonical();
         if ep.expect_proxy || proxy_protocol::trusted(ip, &ep.trust) {
             ip = proxy_protocol::source(&mut socket, ip, &ep.trust).await?;
         }
-        let mut io: BoxTransport = if let Some(tls) = &ep.tls {
+        let mut io: BoxTransport = if let Some(reality) = &ep.reality {
+            reality.accept(socket, direct.clone()).await?
+        } else if !ep.config.flow.is_empty() {
+            crate::reality::vision_tls(
+                socket,
+                ep.tls.as_ref().context("missing TLS")?,
+                direct.clone(),
+            )
+            .await?
+        } else if let Some(tls) = &ep.tls {
             Box::new(tls.accept(socket).await?)
         } else {
             Box::new(socket)
@@ -71,6 +81,9 @@ pub async fn serve(
             _ => bail!("unsupported command"),
         };
         if network == Network::Udp {
+            ensure!(ep.config.flow.is_empty(), "Vision requires TCP");
+        }
+        if network == Network::Udp {
             if vless {
                 ensure!(
                     !matches!(
@@ -87,6 +100,9 @@ pub async fn serve(
         let remote = outbound::tcp(action, &host, port).await?;
         if vless {
             stream.write_all(&[0, 0]).await?
+        }
+        if !ep.config.flow.is_empty() {
+            return crate::reality::vision(stream, remote, &session, &user.uuid, direct).await;
         }
         relay(stream, remote, &session).await
     };
@@ -111,7 +127,16 @@ async fn authenticate(io: &mut BoxTransport, ep: &Endpoint) -> Result<Arc<User>>
             ensure!(io.read_u8().await? == 0, "invalid version");
             let mut key = [0; 16];
             io.read_exact(&mut key).await?;
-            ensure!(io.read_u8().await? == 0, "unsupported extensions");
+            let mut addons = vec![0; io.read_u8().await? as usize];
+            io.read_exact(&mut addons).await?;
+            let flow = ep.config.flow.as_bytes();
+            ensure!(
+                (flow.is_empty() && addons.is_empty())
+                    || (!flow.is_empty()
+                        && addons.starts_with(&[10, flow.len() as u8])
+                        && addons[2..] == *flow),
+                "invalid VLESS flow"
+            );
             accounts.vless.get(&key)
         }
         "trojan" => {
