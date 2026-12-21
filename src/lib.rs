@@ -8,3 +8,4 @@ pub mod outbound;
 pub mod policy;
 pub mod proxy_protocol;
 pub mod runtime;
+mod vmess;

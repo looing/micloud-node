@@ -28,7 +28,7 @@ pub async fn serve(
     ledger: Ledger,
 ) -> Result<()> {
     let ep = changes.borrow_and_update().clone();
-    let (mut stream, user, ip) = timeout(HANDSHAKE, async {
+    let (mut stream, user, ip, vmess) = timeout(HANDSHAKE, async {
         let mut ip = socket.peer_addr()?.ip().to_canonical();
         if ep.expect_proxy || proxy_protocol::trusted(ip, &ep.trust) {
             ip = proxy_protocol::source(&mut socket, ip, &ep.trust).await?;
@@ -38,12 +38,20 @@ pub async fn serve(
         } else {
             Box::new(socket)
         };
-        let user = authenticate(&mut io, &ep).await?;
-        Ok::<_, anyhow::Error>((io, user, ip))
+        let (user, vmess) = if ep.config.protocol == "vmess" {
+            let (user, request) = crate::vmess::authenticate(&mut io, &ep).await?;
+            (user, Some(request))
+        } else {
+            (authenticate(&mut io, &ep).await?, None)
+        };
+        Ok::<_, anyhow::Error>((io, user, ip, vmess))
     })
     .await??;
     let session = Arc::new(ledger.open(ep.id, &user, ip)?);
     let process = async {
+        if let Some(request) = vmess {
+            return request.serve(stream, &ep, &user, &session).await;
+        }
         if ep.config.protocol == "anytls" {
             return anytls_streams(stream, ep.clone(), user.clone(), session).await;
         }
@@ -126,7 +134,7 @@ async fn authenticate(io: &mut BoxTransport, ep: &Endpoint) -> Result<Arc<User>>
     Ok(accounts.by_id[uid].clone())
 }
 
-async fn target(s: &mut (impl AsyncRead + Unpin), vless: bool) -> Result<(String, u16)> {
+pub(crate) async fn target(s: &mut (impl AsyncRead + Unpin), vless: bool) -> Result<(String, u16)> {
     let port = if vless { s.read_u16().await? } else { 0 };
     let kind = s.read_u8().await?;
     let host = match (vless, kind) {

@@ -21,6 +21,7 @@ pub(crate) struct Accounts {
     pub vless: HashMap<[u8; 16], u64>,
     pub trojan: HashMap<[u8; 56], u64>,
     pub anytls: HashMap<[u8; 32], u64>,
+    pub vmess: Vec<crate::vmess::Identity>,
 }
 impl Accounts {
     fn build(users: Vec<User>, configs: &[&Config]) -> Result<Self> {
@@ -32,6 +33,9 @@ impl Accounts {
             needs("anytls") || needs("hysteria"),
         );
         for user in users {
+            if needs("vmess") {
+                index.vmess.push(crate::vmess::Identity::new(&user)?);
+            }
             if vless {
                 let id = uuid::Uuid::parse_str(&user.uuid).context("invalid VLESS credential")?;
                 ensure!(
@@ -69,7 +73,7 @@ impl Endpoint {
         ensure!(
             matches!(
                 c.protocol.as_str(),
-                "trojan" | "anytls" | "vless" | "hysteria"
+                "trojan" | "anytls" | "vless" | "hysteria" | "vmess"
             ),
             "unsupported protocol {}",
             c.protocol
@@ -100,7 +104,7 @@ impl Endpoint {
             !expect_proxy || !trust.is_empty(),
             "PROXY protocol requires trusted sources"
         );
-        let tls = if c.tls == 1 || c.protocol != "vless" {
+        let tls = if c.tls == 1 || !matches!(c.protocol.as_str(), "vless" | "vmess") {
             let cert = c.cert_config.as_ref().context("missing TLS certificate")?;
             ensure!(cert.cert_mode == "content", "expected pushed certificate");
             let chain = rustls_pemfile::certs(&mut cert.cert_content.as_bytes())
