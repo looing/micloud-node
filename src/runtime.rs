@@ -141,6 +141,7 @@ pub struct Runtime {
     trust: Arc<Vec<IpNet>>,
     pub ledger: Ledger,
     listeners: HashMap<u16, Listener>,
+    forwards: crate::forward::Forwards,
 }
 impl Runtime {
     pub fn new(bind: IpAddr, trust: Vec<IpNet>) -> Result<Self> {
@@ -153,10 +154,12 @@ impl Runtime {
             trust: Arc::new(trust),
             ledger: Ledger::default(),
             listeners: HashMap::new(),
+            forwards: Default::default(),
         })
     }
     pub fn stop(&mut self) {
-        self.listeners.clear()
+        self.listeners.clear();
+        self.forwards = Default::default();
     }
     pub fn ids(&self) -> Vec<u32> {
         self.listeners
@@ -193,6 +196,7 @@ impl Runtime {
             };
             prepared.insert(port, (Arc::new(ep), new));
         }
+        self.forwards.apply(self.bind, snap.forwards).await?;
         // Bind every new port before retiring any of the active listeners.
         self.listeners.retain(|port, _| prepared.contains_key(port));
         for (port, (endpoint, new)) in prepared {

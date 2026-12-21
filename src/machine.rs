@@ -30,6 +30,8 @@ pub struct Machine {
 pub struct Snapshot {
     pub machine_id: u32,
     pub nodes: Vec<Node>,
+    #[serde(default)]
+    pub forwards: Vec<crate::forward::Forward>,
     pub users: HashMap<u32, Vec<User>>,
 }
 
@@ -92,6 +94,17 @@ impl Snapshot {
             for r in &mut node.config.group_routes {
                 r.validate()?
             }
+        }
+        for f in &self.forwards {
+            ensure!(
+                f.id > 0
+                    && ids.insert(f.id)
+                    && f.listen != 0
+                    && ports.insert(f.listen)
+                    && f.port != 0
+                    && !f.host.trim().is_empty(),
+                "invalid forward or duplicate port"
+            );
         }
         for users in self.users.values() {
             let mut ids = HashSet::new();
