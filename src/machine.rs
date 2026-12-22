@@ -1,3 +1,5 @@
+mod legacy;
+
 use crate::policy::{Rule, User};
 use anyhow::{Result, ensure};
 use futures_util::{SinkExt, StreamExt};
@@ -18,8 +20,27 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MachineApi {
+    #[default]
+    Snapshot,
+    Legacy,
+}
+
+impl std::str::FromStr for MachineApi {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "snapshot" => Ok(Self::Snapshot),
+            "legacy" => Ok(Self::Legacy),
+            _ => anyhow::bail!("MICLOUD_MACHINE_API must be snapshot or legacy"),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Machine {
+    api: MachineApi,
     pub id: u32,
     base: Url,
     token: String,
@@ -173,8 +194,38 @@ impl Snapshot {
     }
 }
 
+const SNAPSHOT_LIMIT: usize = 64 * 1024 * 1024;
+
+// Bound the complete refresh, including all per-node requests on old gateways.
+// Only expose input positions in errors. A malformed reply can contain secrets.
+async fn receive<T: serde::de::DeserializeOwned>(
+    req: reqwest::RequestBuilder,
+    remaining: &mut usize,
+) -> Result<T> {
+    let mut res = req.send().await?.error_for_status()?;
+    ensure!(
+        res.status().is_success(),
+        "unexpected Gateway status {}",
+        res.status()
+    );
+    let mut buf = Vec::new();
+    while let Some(chunk) = res.chunk().await? {
+        ensure!(
+            chunk.len() <= *remaining,
+            "Gateway response budget exceeded"
+        );
+        *remaining -= chunk.len();
+        buf.extend(chunk);
+    }
+    serde_json::from_slice(&buf)
+        .map_err(|e| anyhow::anyhow!("invalid Gateway response at {}:{}", e.line(), e.column()))
+}
+
 impl Machine {
     pub fn new(id: u32, gateway: &str, token: String) -> Result<Self> {
+        Self::with_api(id, gateway, token, MachineApi::default())
+    }
+    pub fn with_api(id: u32, gateway: &str, token: String, api: MachineApi) -> Result<Self> {
         let base = Url::parse(gateway)?;
         ensure!(
             id > 0 && !token.trim().is_empty(),
@@ -199,6 +250,7 @@ impl Machine {
             .timeout(Duration::from_secs(25))
             .build()?;
         Ok(Self {
+            api,
             id,
             base,
             token,
@@ -214,39 +266,35 @@ impl Machine {
         u
     }
     pub async fn snapshot(&self) -> Result<Snapshot> {
-        let mut res = self
-            .client
-            .get(self.url("machine/snapshot"))
-            .bearer_auth(&self.token)
-            .send()
-            .await?
-            .error_for_status()?;
-        let mut buf = Vec::new();
-        while let Some(chunk) = res.chunk().await? {
-            ensure!(
-                buf.len() + chunk.len() <= 64 * 1024 * 1024,
-                "snapshot too large"
-            );
-            buf.extend(chunk);
-        }
-        let mut s: Snapshot = serde_json::from_slice(&buf)
-            .map_err(|e| anyhow::anyhow!("invalid snapshot at {}:{}", e.line(), e.column()))?;
+        let mut remaining = SNAPSHOT_LIMIT;
+        let mut s: Snapshot = match self.api {
+            MachineApi::Snapshot => {
+                let request = self
+                    .client
+                    .get(self.url("machine/snapshot"))
+                    .bearer_auth(&self.token);
+                receive(request, &mut remaining).await?
+            }
+            MachineApi::Legacy => {
+                timeout(
+                    Duration::from_secs(45),
+                    self.legacy_snapshot(&mut remaining),
+                )
+                .await??
+            }
+        };
         s.validate(self.id)?;
         Ok(s)
     }
     pub async fn report(&self, report: &impl serde::Serialize) -> Result<()> {
-        let response = self
-            .client
-            .post(self.url("report"))
-            .bearer_auth(&self.token)
-            .json(report)
-            .send()
-            .await?
-            .error_for_status()?;
-        ensure!(
-            response.json::<Value>().await?["data"] == true,
-            "missing billing acknowledgement"
-        );
+        let req = self.client.post(self.url("report"));
+        let req = match self.api {
+            MachineApi::Snapshot => req.bearer_auth(&self.token).json(report),
+            MachineApi::Legacy => self.legacy_report(req, report)?,
+        };
+        let mut remaining = 64 * 1024;
+        let ack: Value = receive(req, &mut remaining).await?;
+        ensure!(ack["data"] == true, "missing billing acknowledgement");
         Ok(())
     }
 

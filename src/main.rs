@@ -1,5 +1,8 @@
 use anyhow::{Context, Result};
-use micloud_node::{machine::Machine, runtime::Runtime};
+use micloud_node::{
+    machine::{Machine, MachineApi},
+    runtime::Runtime,
+};
 use std::{env, path::PathBuf, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
@@ -24,11 +27,18 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let var = |k| env::var(k).with_context(|| format!("missing {k}"));
-    let machine = Machine::new(
+    let api = match env::var("MICLOUD_MACHINE_API") {
+        Ok(value) => value.parse()?,
+        Err(env::VarError::NotPresent) => MachineApi::default(),
+        Err(_) => anyhow::bail!("invalid MICLOUD_MACHINE_API"),
+    };
+    let machine = Machine::with_api(
         var("MICLOUD_MACHINE_ID")?.parse()?,
         &var("MICLOUD_GATEWAY")?,
         var("MICLOUD_TOKEN")?,
+        api,
     )?;
+    eprintln!("machine {} using {api:?} API", machine.id);
     let trust = env::var("MICLOUD_TRUSTED_PROXIES")
         .unwrap_or_default()
         .split(',')
