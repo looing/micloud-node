@@ -18,6 +18,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"time"
 
 	tls "github.com/metacubex/utls"
@@ -79,7 +80,7 @@ func realityTest() {
 	check(err)
 	conn, err := v.DialConn(client, M.ParseSocksaddr(os.Args[3]))
 	check(err)
-	for _, s := range []string{"hello", "next"} {
+	for _, s := range []string{strings.Repeat("A", 60*1024), "hello", "next"} {
 		_, err = conn.Write([]byte(s))
 		check(err)
 		data := make([]byte, len(s))

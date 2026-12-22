@@ -333,17 +333,27 @@ pub(crate) async fn vision(
         let mut auth = [0; 16];
         reader.read_exact(&mut auth).await?;
         ensure!(auth == *key.as_bytes(), "invalid Vision header");
+        // Vision carries separate 16-bit payload and padding lengths. A single
+        // frame may span multiple TLS records. Bound the scratch space per stream.
+        let mut chunk = vec![0; 8192];
         loop {
             let mode = reader.read_u8().await?;
             ensure!(mode <= 2, "invalid Vision mode");
-            let size = reader.read_u16().await? as usize;
-            let padding = reader.read_u16().await? as usize;
-            ensure!(size + padding <= 32768, "invalid Vision frame");
-            let mut body = vec![0; size + padding];
-            reader.read_exact(&mut body).await?;
-            session.pace(0, size).await;
-            wr.write_all(&body[..size]).await?;
-            session.record(0, size);
+            let mut size = reader.read_u16().await? as usize;
+            let mut padding = reader.read_u16().await? as usize;
+            while size > 0 {
+                let n = size.min(chunk.len());
+                reader.read_exact(&mut chunk[..n]).await?;
+                session.pace(0, n).await;
+                wr.write_all(&chunk[..n]).await?;
+                session.record(0, n);
+                size -= n;
+            }
+            while padding > 0 {
+                let n = padding.min(chunk.len());
+                reader.read_exact(&mut chunk[..n]).await?;
+                padding -= n;
+            }
             if mode != 0 {
                 direct.store(mode == 2, Ordering::Release);
                 break;
