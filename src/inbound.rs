@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use anytls::BoxTransport;
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -296,7 +296,7 @@ async fn datagrams(
 ) -> Result<()> {
     let mut socket = None;
     let mut destination = None;
-    let mut buf = vec![0; 65535];
+    let mut buf = vec![0; UDP_HEADROOM + 65535];
     loop {
         let (name, port, len) = timeout(Duration::from_secs(90), async {
             let (name, p) = if vless {
@@ -326,28 +326,75 @@ async fn datagrams(
         session.pace(0, len).await;
         let n = socket.send(&buf[..len]).await?;
         session.record(0, n);
-        let n = timeout(Duration::from_secs(15), socket.recv(&mut buf)).await??;
+        let n = timeout(
+            Duration::from_secs(15),
+            socket.recv(&mut buf[UDP_HEADROOM..]),
+        )
+        .await??;
         session.pace(1, n).await;
-        if !vless {
-            let peer = socket.peer_addr()?;
-            match peer.ip() {
-                IpAddr::V4(ip) => {
-                    io.write_u8(1).await?;
-                    io.write_all(&ip.octets()).await?
-                }
-                IpAddr::V6(ip) => {
-                    io.write_u8(4).await?;
-                    io.write_all(&ip.octets()).await?
-                }
-            }
-            io.write_u16(peer.port()).await?;
-        }
-        io.write_u16(n as u16).await?;
-        if !vless {
-            io.write_u16(0x0d0a).await?
-        }
-        io.write_all(&buf[..n]).await?;
+        let peer = if vless {
+            None
+        } else {
+            Some(socket.peer_addr()?)
+        };
+        io.write_all(datagram_reply(&mut buf, n, peer)).await?;
         io.flush().await?;
         session.record(1, n);
+    }
+}
+
+// Reserve space for the longest Trojan address, port, length and delimiter.
+// A single write keeps small replies out of separate TLS records.
+const UDP_HEADROOM: usize = 1 + 16 + 2 + 2 + 2;
+
+fn datagram_reply(buf: &mut [u8], n: usize, peer: Option<SocketAddr>) -> &[u8] {
+    use bytes::BufMut;
+    let header_len = match peer {
+        None => 2,
+        Some(SocketAddr::V4(_)) => 1 + 4 + 2 + 2 + 2,
+        Some(SocketAddr::V6(_)) => UDP_HEADROOM,
+    };
+    let frame = &mut buf[UDP_HEADROOM - header_len..UDP_HEADROOM + n];
+    let mut header = &mut frame[..header_len];
+    if let Some(addr) = peer {
+        match addr.ip() {
+            IpAddr::V4(ip) => {
+                header.put_u8(1);
+                header.put_slice(&ip.octets());
+            }
+            IpAddr::V6(ip) => {
+                header.put_u8(4);
+                header.put_slice(&ip.octets());
+            }
+        }
+        header.put_u16(addr.port());
+    }
+    header.put_u16(n as u16);
+    if peer.is_some() {
+        header.put_slice(b"\r\n");
+    }
+    frame
+}
+
+#[cfg(test)]
+mod datagram_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_reply_address_length_and_payload() {
+        let mut buf = [0; UDP_HEADROOM + 3];
+        buf[UDP_HEADROOM..].copy_from_slice(b"abc");
+        let v4 = "127.0.0.1:443".parse().unwrap();
+        let v6 = "[::1]:443".parse().unwrap();
+        assert_eq!(
+            datagram_reply(&mut buf, 3, Some(v4)),
+            b"\x01\x7f\0\0\x01\x01\xbb\0\x03\r\nabc"
+        );
+        let msg = datagram_reply(&mut buf, 3, Some(v6));
+        assert_eq!(msg[0], 4);
+        assert_eq!(&msg[1..17], &Ipv6Addr::LOCALHOST.octets());
+        assert_eq!(&msg[17..], b"\x01\xbb\0\x03\r\nabc");
+        assert_eq!(datagram_reply(&mut buf, 3, None), b"\0\x03abc");
+        assert_eq!(datagram_reply(&mut buf, 0, None), b"\0\0");
     }
 }
