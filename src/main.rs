@@ -22,10 +22,16 @@ async fn shutdown() {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
-    if env::args().nth(1).as_deref() == Some("--version") {
-        println!("micloud-node-rs {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
+    let mut args = env::args().skip(1);
+    let check = match (args.next().as_deref(), args.next()) {
+        (None, None) => false,
+        (Some("--check"), None) => true,
+        (Some("--version"), None) => {
+            println!("micloud-node-rs {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => anyhow::bail!("usage: micloud-node [--version | --check]"),
+    };
     let var = |k| env::var(k).with_context(|| format!("missing {k}"));
     let api = match env::var("MICLOUD_MACHINE_API") {
         Ok(value) => value.parse()?,
@@ -64,6 +70,36 @@ async fn main() -> Result<()> {
         runtime.private_targets.iter().all(|n| n.prefix_len() > 0),
         "cannot allow all private destinations"
     );
+    if check {
+        let snapshot = machine.snapshot().await?;
+        anyhow::ensure!(
+            api != MachineApi::Legacy || !snapshot.nodes.is_empty(),
+            "no legacy landing nodes on this machine"
+        );
+        for node in &snapshot.nodes {
+            let c = &node.config;
+            let transport = match (c.protocol.as_str(), c.tls) {
+                ("vless", 2) => "REALITY",
+                ("anytls", _) | (_, 1) => "TLS",
+                _ => "default",
+            };
+            let vision = if c.flow == "xtls-rprx-vision" {
+                " Vision"
+            } else {
+                ""
+            };
+            eprintln!(
+                "checking node {} {} {transport}{vision} port {} users {}",
+                node.id,
+                c.protocol,
+                c.server_port,
+                snapshot.users[&node.user_set].len()
+            );
+        }
+        runtime.check(snapshot)?;
+        println!("configuration valid (check only, no listeners, monitoring or billing)");
+        return Ok(());
+    }
     let spool = PathBuf::from(env::var("MICLOUD_STATE").unwrap_or_else(|_| "micloud-state".into()));
     let (tx, mut events) = mpsc::channel(1);
     let monitor = machine.clone();
@@ -86,6 +122,7 @@ async fn main() -> Result<()> {
         }
     });
     let mut last = Instant::now();
+    let mut healthy = false;
     let stop = shutdown();
     tokio::pin!(stop);
     loop {
@@ -105,11 +142,17 @@ async fn main() -> Result<()> {
         let delay = match applied {
             Ok(()) => {
                 last = Instant::now();
-                active.send_replace(runtime.ids());
+                let ids = runtime.ids();
+                if !healthy || ids != *active.borrow() {
+                    eprintln!("configuration applied, active landing nodes {ids:?}");
+                }
+                healthy = true;
+                active.send_replace(ids);
                 60
             }
             Err(err) => {
                 eprintln!("configuration: {err:#}");
+                healthy = false;
                 machine.applied(None);
                 let revoked = err
                     .downcast_ref::<reqwest::Error>()

@@ -190,3 +190,36 @@ async fn billing_requires_positive_ack_and_retries_without_mutating_payload() {
     assert!(report.get("token").is_none());
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn preflight_validates_both_protocols_without_claiming_live_ports() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use micloud_node::runtime::Runtime;
+    use x25519_dalek::{PublicKey, StaticSecret};
+    let mut steps = pair(roster());
+    let ip = "127.0.0.1";
+    let live = TcpListener::bind((ip, 0)).await.unwrap();
+    let other = TcpListener::bind((ip, 0)).await.unwrap();
+    let k = StaticSecret::from([7; 32]);
+    steps[1].2["server_port"] = json!(live.local_addr().unwrap().port());
+    steps[1].2["tls_settings"] = json!({
+        "server_name":"localhost", "short_id":"01020304",
+        "private_key":URL_SAFE_NO_PAD.encode(k.as_bytes()),
+        "public_key":URL_SAFE_NO_PAD.encode(PublicKey::from(&k).as_bytes())
+    });
+    steps[3].2["server_port"] = json!(other.local_addr().unwrap().port());
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    steps[3].2["cert_config"] = json!({
+        "cert_mode":"content", "cert_content":cert.cert.pem(),
+        "key_content":cert.key_pair.serialize_pem()
+    });
+    let mut rt = Runtime::new(ip.parse().unwrap(), vec![]).unwrap();
+    rt.check(fetch(steps.clone()).await.unwrap()).unwrap();
+    assert!(rt.ids().is_empty());
+    assert!(rt.apply(fetch(steps.clone()).await.unwrap()).await.is_err());
+    steps[3].2["cert_config"]["key_content"] = json!("");
+    assert!(rt.check(fetch(steps.clone()).await.unwrap()).is_err());
+    steps[1].2["tls_settings"]["public_key"] = json!("mismatch");
+    let err = rt.check(fetch(steps).await.unwrap()).unwrap_err();
+    assert!(format!("{err:#}").contains("mismatched REALITY keys"));
+}

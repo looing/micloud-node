@@ -230,7 +230,12 @@ impl Runtime {
         ids.dedup();
         ids
     }
-    pub async fn apply(&mut self, mut snap: Snapshot) -> Result<()> {
+    // Exercise exactly the same account, policy, transport and TLS checks as
+    // activation. The old agent can keep ownership of its sockets throughout.
+    pub fn check(&self, snap: Snapshot) -> Result<()> {
+        self.prepare(snap).map(drop)
+    }
+    fn prepare(&self, mut snap: Snapshot) -> Result<(Vec<Endpoint>, Vec<crate::forward::Forward>)> {
         snap.validate(snap.machine_id)?;
         let mut accounts = HashMap::new();
         for (set, users) in snap.users {
@@ -242,11 +247,7 @@ impl Runtime {
                 .collect::<Vec<_>>();
             accounts.insert(set, Arc::new(Accounts::build(users, &configs)?));
         }
-        enum Bound {
-            Tcp(TcpListener),
-            Quic(crate::hysteria::Server),
-        }
-        let mut prepared = HashMap::new();
+        let mut endpoints = Vec::new();
         for (id, set, mut config) in snap
             .nodes
             .into_iter()
@@ -256,6 +257,19 @@ impl Runtime {
             let port = config.server_port;
             let ep = Endpoint::build(id, config, accounts[&set].clone(), self.trust.clone())
                 .with_context(|| format!("node {id} port {port}"))?;
+            endpoints.push(ep);
+        }
+        Ok((endpoints, snap.forwards))
+    }
+    pub async fn apply(&mut self, snap: Snapshot) -> Result<()> {
+        let (endpoints, forwards) = self.prepare(snap)?;
+        enum Bound {
+            Tcp(TcpListener),
+            Quic(crate::hysteria::Server),
+        }
+        let mut prepared = HashMap::new();
+        for ep in endpoints {
+            let port = ep.config.server_port;
             let quic = ep.config.protocol == "hysteria";
             let new = if self.listeners.contains_key(&(port, quic)) {
                 None
@@ -271,7 +285,7 @@ impl Runtime {
             };
             prepared.insert((port, quic), (Arc::new(ep), new));
         }
-        self.forwards.apply(self.bind, snap.forwards).await?;
+        self.forwards.apply(self.bind, forwards).await?;
         // Bind every new port before retiring any of the active listeners.
         self.listeners.retain(|port, _| prepared.contains_key(port));
         for (port, (endpoint, new)) in prepared {
