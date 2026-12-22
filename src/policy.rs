@@ -205,18 +205,26 @@ impl Rule {
     }
 }
 
-pub fn decide<'a>(rules: &'a [Rule], user: &User, host: &str, network: Network) -> &'a Action {
+pub(crate) fn blocked(mask: u8, host: &str) -> bool {
+    if mask == 0 {
+        return false;
+    }
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let ip = host.parse::<IpAddr>().ok();
-    for (bit, class) in [
+    [
         (1, Category::Ai),
         (2, Category::Streaming),
         (4, Category::Youtube),
         (8, Category::Tiktok),
-    ] {
-        if user.blocked_services & bit != 0 && class.matches(&host) {
-            return &Action::Reject;
-        }
+    ]
+    .iter()
+    .any(|(bit, class)| mask & bit != 0 && class.matches(&host))
+}
+
+pub fn decide<'a>(rules: &'a [Rule], user: &User, host: &str, network: Network) -> &'a Action {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let ip = host.parse::<IpAddr>().ok();
+    if blocked(user.blocked_services, &host) {
+        return &Action::Reject;
     }
     for r in rules {
         let t = &r.targets;

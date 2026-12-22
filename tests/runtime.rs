@@ -44,6 +44,7 @@ async fn vless_proxy_revoke_and_failed_reload() {
         let port=unused().await;
         let cfg=json!({"protocol":"vless","network":"tcp","server_port":port,"networkSettings":{"acceptProxyProtocol":true}});
         let mut rt=Runtime::new("127.0.0.1".parse().unwrap(),vec!["127.0.0.1/32".parse().unwrap()]).unwrap();
+        rt.private_targets.push("127.0.0.1/32".parse().unwrap());
         rt.apply(snap(cfg.clone(),true)).await.unwrap();
         let echo=TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client=TcpStream::connect(("127.0.0.1",port)).await.unwrap();
@@ -62,6 +63,42 @@ async fn vless_proxy_revoke_and_failed_reload() {
 }
 
 #[tokio::test]
+async fn ip_target_cannot_hide_a_blocked_http_host() {
+    timeout(Duration::from_secs(6), async {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = unused().await;
+        let mut rt = Runtime::new("127.0.0.1".parse().unwrap(), vec![]).unwrap();
+        rt.private_targets.push("127.0.0.1/32".parse().unwrap());
+        let mut snapshot = snap(json!({"protocol":"vless","server_port":port}), true);
+        let body = b"GET / HTTP/1.1\r\nHost: api.chatgpt.com:443\r\n\r\n";
+        for restricted in [true, false] {
+            snapshot.users.get_mut(&10).unwrap()[0].blocked_services =
+                if restricted { 1 } else { 0 };
+            rt.apply(snapshot).await.unwrap();
+            let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            client
+                .write_all(&vless(echo.local_addr().unwrap().port(), 1))
+                .await
+                .unwrap();
+            let (mut peer, _) = echo.accept().await.unwrap();
+            client.read_exact(&mut [0; 2]).await.unwrap();
+            client.write_all(&body[..22]).await.unwrap();
+            client.write_all(&body[22..]).await.unwrap();
+            let mut buf = vec![0; body.len()];
+            if restricted {
+                assert_eq!(peer.read(&mut buf).await.unwrap(), 0);
+            } else {
+                peer.read_exact(&mut buf).await.unwrap();
+                assert_eq!(buf, body);
+            }
+            snapshot = snap(json!({"protocol":"vless","server_port":port}), true);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn vless_datagram_and_blocked_domain() {
     timeout(Duration::from_secs(5), async {
         let port = unused().await;
@@ -71,6 +108,7 @@ async fn vless_datagram_and_blocked_domain() {
             "action":"route","protocol":"socks","settings":{"server":"127.0.0.1","server_port":forbidden_exit.local_addr().unwrap().port()}
         }]});
         let mut rt = Runtime::new("127.0.0.1".parse().unwrap(), vec![]).unwrap();
+        rt.private_targets.push("127.0.0.1/32".parse().unwrap());
         rt.apply(snap(cfg, true)).await.unwrap();
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -104,6 +142,7 @@ async fn trojan_and_anytls_over_real_tls() {
             let port=unused().await;
             let cfg=json!({"protocol":protocol,"server_port":port,"tls":1,"cert_config":{"cert_mode":"content","cert_content":cert.cert.pem(),"key_content":cert.key_pair.serialize_pem()}});
             let mut rt=Runtime::new("127.0.0.1".parse().unwrap(),vec![]).unwrap();
+        rt.private_targets.push("127.0.0.1/32".parse().unwrap());
             rt.apply(snap(cfg,true)).await.unwrap();
             let echo=TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut roots=rustls::RootCertStore::empty();roots.add(cert.cert.der().clone()).unwrap();
@@ -153,6 +192,7 @@ async fn relay_uses_landing_account_and_revokes_restricted_sessions() {
         };
         let ip = "127.0.0.1".parse().unwrap();
         let mut rt = Runtime::new(ip, vec!["127.0.0.1/32".parse().unwrap()]).unwrap();
+        rt.private_targets.push("127.0.0.1/32".parse().unwrap());
         assert!(rt.apply(policy(base, vec![9], 9)).await.is_err());
         assert!(
             Runtime::new(ip, vec![])

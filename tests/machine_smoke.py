@@ -103,7 +103,7 @@ def measure(exe, directory, http, echo):
                           network="tcp", server_port=sock.getsockname()[1])
             nodes.append(dict(id=i + 1, user_set=1, config=config))
     env = dict(MICLOUD_MACHINE_ID="1", MICLOUD_TOKEN=TOKEN, MICLOUD_BIND=IP,
-               MICLOUD_STATE=directory, MICLOUD_GATEWAY=f"http://{IP}:{http.server_port}",
+               MICLOUD_PRIVATE_TARGETS="127.0.0.1/32", MICLOUD_STATE=directory, MICLOUD_GATEWAY=f"http://{IP}:{http.server_port}",
                PATH=os.environ["PATH"])
     proc = subprocess.Popen([exe], env=env)
     try:

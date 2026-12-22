@@ -297,7 +297,7 @@ async fn tcp(
     })
     .await??;
     let action = policy::decide(&ep.config.group_routes, &user, &host, Network::Tcp);
-    let remote = match outbound::tcp(action, &host, port).await {
+    let remote = match outbound::tcp(action, &host, port, &ep.config.private_targets).await {
         Ok(s) => s,
         Err(e) => {
             send.write_all(&[1, 0, 0]).await?;
@@ -390,7 +390,7 @@ async fn udp_peer(
         .await?
         .next()
         .context("no address")?;
-    let sock = outbound::udp(action, addr).await?;
+    let sock = outbound::udp(action, addr, &ep.config.private_targets).await?;
     let name = addr.to_string();
     let mut buf = vec![0; 65535];
     let mut seq = 0u16;

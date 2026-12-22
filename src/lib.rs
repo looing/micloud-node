@@ -3,6 +3,7 @@ pub mod accounting;
 pub mod forward;
 mod hysteria;
 mod inbound;
+mod inspect;
 pub mod machine;
 mod mieru;
 pub mod outbound;

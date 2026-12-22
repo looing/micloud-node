@@ -67,6 +67,7 @@ pub async fn serve(
     drop(ep);
     let ep = active;
     let session = Arc::new(ledger.open(ep.id, &user, ip)?);
+    let activity = session.clone();
     let process = async {
         if let Some(request) = mieru {
             return request
@@ -111,7 +112,7 @@ pub async fn serve(
             return datagrams(stream, &ep, &user, &session, vless, host, port).await;
         }
         let action = policy::decide(&ep.config.group_routes, &user, &host, network);
-        let remote = outbound::tcp(action, &host, port).await?;
+        let remote = outbound::tcp(action, &host, port, &ep.config.private_targets).await?;
         if vless {
             stream.write_all(&[0, 0]).await?
         }
@@ -129,6 +130,7 @@ pub async fn serve(
                 let new=changes.borrow_and_update();
                 ensure!(new.id==ep.id && new.config==ep.config && new.accounts.by_id.get(&user.id)==Some(&user),"authorization changed");
             }
+            _=activity.idle()=>bail!("idle connection"),
             res=&mut process=>return res,
         }
     }
@@ -205,6 +207,9 @@ pub(crate) async fn transfer(
     session: &Session,
     direction: usize,
 ) -> Result<()> {
+    if direction == 0 {
+        return crate::inspect::Upload::new(session).copy(from, to).await;
+    }
     let mut buf = vec![0; 8192];
     loop {
         let n = from.read(&mut buf).await?;
@@ -274,7 +279,7 @@ async fn anytls_streams(
                 jobs.spawn(async move {
                     let (host,port)=timeout(HANDSHAKE,target(&mut stream,false)).await??;
                     let action=policy::decide(&ep.config.group_routes,&user,&host,Network::Tcp);
-                    match outbound::tcp(action,&host,port).await {
+                    match outbound::tcp(action,&host,port, &ep.config.private_targets).await {
                         Ok(remote)=>{stream.handshake_success().await?;relay(stream,remote,&session).await}
                         Err(err)=>{stream.handshake_failure("unavailable").await?;Err(err)}
                     }
@@ -320,7 +325,7 @@ async fn datagrams(
                 .await?
                 .next()
                 .context("no address")?;
-            socket = Some(outbound::udp(action, addr).await?);
+            socket = Some(outbound::udp(action, addr, &ep.config.private_targets).await?);
             destination = Some((name, port));
         }
         let socket = socket.as_ref().unwrap();

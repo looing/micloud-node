@@ -24,6 +24,7 @@ pub struct Machine {
     base: Url,
     token: String,
     client: Client,
+    applied: std::sync::Arc<std::sync::Mutex<Option<Vec<u32>>>>,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +76,8 @@ pub struct Config {
     pub server_port: u16,
     #[serde(skip)]
     pub(crate) relay_groups: Option<Vec<i32>>,
+    #[serde(skip)]
+    pub(crate) private_targets: Vec<ipnet::IpNet>,
     #[serde(default)]
     pub group_routes: Vec<Rule>,
     #[serde(default)]
@@ -200,6 +203,7 @@ impl Machine {
             base,
             token,
             client,
+            applied: Default::default(),
         })
     }
     fn url(&self, path: &str) -> Url {
@@ -246,6 +250,10 @@ impl Machine {
         Ok(())
     }
 
+    // A snapshot download is not a successful bind. Publish only confirmed listeners.
+    pub fn applied(&self, ids: Option<Vec<u32>>) {
+        *self.applied.lock().unwrap() = ids;
+    }
     pub async fn monitor(&self, events: mpsc::Sender<()>) {
         let mut sample = Monitor::new();
         while !events.is_closed() {
@@ -269,7 +277,9 @@ impl Machine {
         let (mut ws, _) = timeout(Duration::from_secs(15), connect_async(req)).await??;
         let mut versions = Value::Null;
         loop {
-            let message = Message::Text(sample.sample().to_string().into());
+            let mut metrics = sample.sample();
+            metrics["applied"] = json!(*self.applied.lock().unwrap());
+            let message = Message::Text(metrics.to_string().into());
             timeout(Duration::from_secs(10), ws.send(message)).await??;
             let frame = timeout(Duration::from_secs(15), ws.next())
                 .await?
@@ -388,12 +398,14 @@ mod tests {
         )
         .unwrap();
         let (tx, mut rx) = mpsc::channel(1);
+        m.applied(Some(vec![5, 11]));
         let client = tokio::spawn(async move { m.monitor(tx).await });
         let (c, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(c).await.unwrap();
         let sample: Value =
             serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
         assert!(sample["memTotal"].as_u64().unwrap() > 0 && sample["watch"] == true);
+        assert_eq!(sample["applied"], json!([5, 11]));
         ws.send(Message::Text(r#"{"versions":["4","8"]}"#.into()))
             .await
             .unwrap();

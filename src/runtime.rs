@@ -196,6 +196,7 @@ impl Drop for Listener {
 pub struct Runtime {
     bind: IpAddr,
     trust: Arc<Vec<IpNet>>,
+    pub private_targets: Vec<IpNet>,
     pub ledger: Ledger,
     listeners: HashMap<(u16, bool), Listener>,
     forwards: crate::forward::Forwards,
@@ -209,6 +210,7 @@ impl Runtime {
         Ok(Self {
             bind,
             trust: Arc::new(trust),
+            private_targets: Vec::new(),
             ledger: Ledger::default(),
             listeners: HashMap::new(),
             forwards: Default::default(),
@@ -245,11 +247,12 @@ impl Runtime {
             Quic(crate::hysteria::Server),
         }
         let mut prepared = HashMap::new();
-        for (id, set, config) in snap
+        for (id, set, mut config) in snap
             .nodes
             .into_iter()
             .flat_map(crate::machine::Node::listeners)
         {
+            config.private_targets.clone_from(&self.private_targets);
             let port = config.server_port;
             let ep = Endpoint::build(id, config, accounts[&set].clone(), self.trust.clone())
                 .with_context(|| format!("node {id} port {port}"))?;

@@ -26,9 +26,50 @@ mod std_socket {
     pub use std::os::windows::io::AsSocket as Socket;
 }
 
-async fn dial(host: &str, port: u16, iface: Option<&str>) -> Result<TcpStream> {
+// User requests are untrusted, including DNS answers. A configured SOCKS server
+// and a relay's upstream are administrator-selected infrastructure, not targets.
+fn permitted(ip: IpAddr, exceptions: &[ipnet::IpNet]) -> bool {
+    let ip = ip.to_canonical();
+    let private = match ip {
+        IpAddr::V4(v) => {
+            let [a, b, c, _] = v.octets();
+            if a == 0 || a >= 224 || v.is_link_local() || v.octets() == [100, 100, 100, 200] {
+                return false;
+            }
+            v.is_private()
+                || v.is_loopback()
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 198 && (18..=19).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+        }
+        IpAddr::V6(v) => {
+            if v.is_unspecified() || v.is_multicast() || v.is_unicast_link_local() {
+                return false;
+            }
+            let s = v.segments();
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return permitted(
+                    IpAddr::V4(std::net::Ipv4Addr::from((v.to_bits() & 0xffff_ffff) as u32)),
+                    exceptions,
+                );
+            }
+            v.is_loopback() || v.is_unique_local() || s[0] == 0 || (s[0] & 0xffc0) == 0xfec0
+        }
+    };
+    !private || exceptions.iter().any(|n| n.contains(&ip))
+}
+
+async fn dial(
+    host: &str,
+    port: u16,
+    iface: Option<&str>,
+    filter: Option<&[ipnet::IpNet]>,
+) -> Result<TcpStream> {
     let mut last = None;
     for addr in lookup_host((host, port)).await? {
+        if filter.is_some_and(|allow| !permitted(addr.ip(), allow)) {
+            continue;
+        }
         let socket = if addr.is_ipv4() {
             TcpSocket::new_v4()?
         } else {
@@ -43,26 +84,42 @@ async fn dial(host: &str, port: u16, iface: Option<&str>) -> Result<TcpStream> {
     bail!("connection failed: {:?}", last)
 }
 
-pub async fn tcp(action: &Action, host: &str, port: u16) -> Result<TcpStream> {
+pub async fn tcp(
+    action: &Action,
+    host: &str,
+    port: u16,
+    allow: &[ipnet::IpNet],
+) -> Result<TcpStream> {
+    ensure!(port != 0, "invalid destination port");
     tokio::time::timeout(Duration::from_secs(12), async {
         match action {
-            Action::Allow => dial(host, port, None).await,
+            Action::Allow => dial(host, port, None, Some(allow)).await,
             Action::Reject => bail!("access denied"),
             Action::Route {
                 protocol: Protocol::Direct,
                 settings: s,
-            } => dial(host, port, s.bind_interface.as_deref()).await,
+            } => dial(host, port, s.bind_interface.as_deref(), Some(allow)).await,
             Action::Route {
                 protocol: Protocol::Socks,
                 settings: s,
-            } => socks(s, host, port).await,
+            } => {
+                let name = host.trim_end_matches('.').to_ascii_lowercase();
+                ensure!(
+                    name != "localhost"
+                        && !name.ends_with(".localhost")
+                        && !name.contains(['[', ']', '%'])
+                        && !name.parse::<IpAddr>().is_ok_and(|ip| !permitted(ip, allow)),
+                    "private destination"
+                );
+                socks(s, host, port).await
+            }
         }
     })
     .await?
 }
 
 async fn socks(s: &Settings, host: &str, port: u16) -> Result<TcpStream> {
-    let mut stream = dial(&s.server, s.server_port, s.bind_interface.as_deref()).await?;
+    let mut stream = dial(&s.server, s.server_port, s.bind_interface.as_deref(), None).await?;
     let method = if s.username.is_empty() { 0 } else { 2 };
     stream.write_all(&[5, 1, method]).await?;
     let mut hello = [0; 2];
@@ -108,7 +165,11 @@ async fn socks(s: &Settings, host: &str, port: u16) -> Result<TcpStream> {
     Ok(stream)
 }
 
-pub async fn udp(action: &Action, addr: SocketAddr) -> Result<UdpSocket> {
+pub async fn udp(action: &Action, addr: SocketAddr, allow: &[ipnet::IpNet]) -> Result<UdpSocket> {
+    ensure!(
+        addr.port() != 0 && permitted(addr.ip(), allow),
+        "invalid or private UDP destination"
+    );
     let iface = match action {
         Action::Allow => None,
         Action::Reject => bail!("access denied"),
@@ -147,15 +208,22 @@ mod tests {
             },
         };
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let stream = tcp(&route, "127.0.0.1", server.local_addr().unwrap().port())
-            .await
-            .unwrap();
+        let stream = tcp(
+            &route,
+            "127.0.0.1",
+            server.local_addr().unwrap().port(),
+            &local(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             socket2::SockRef::from(&stream).device().unwrap().unwrap(),
             b"lo"
         );
         let recv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let send = udp(&route, recv.local_addr().unwrap()).await.unwrap();
+        let send = udp(&route, recv.local_addr().unwrap(), &local())
+            .await
+            .unwrap();
         assert_eq!(
             socket2::SockRef::from(&send).device().unwrap().unwrap(),
             b"lo"
@@ -165,6 +233,43 @@ mod tests {
         recv.recv(&mut buf).await.unwrap();
         assert_eq!(&buf, b"udp");
     }
+    fn local() -> [ipnet::IpNet; 1] {
+        ["127.0.0.1/32".parse().unwrap()]
+    }
+    #[tokio::test]
+    async fn guard_applies_to_dns_literals_and_datagrams() {
+        for ip in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "100.64.2.1",
+            "10.0.0.1",
+            "172.16.1.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fc00::1",
+            "fe80::1",
+            "64:ff9b::a9fe:a9fe",
+            "224.0.0.1",
+            "::",
+        ] {
+            assert!(!permitted(ip.parse().unwrap(), &[]), "{ip}");
+        }
+        assert!(permitted("8.8.8.8".parse().unwrap(), &[]));
+        assert!(permitted("2606:4700:4700::1111".parse().unwrap(), &[]));
+        assert!(!permitted(
+            "169.254.169.254".parse().unwrap(),
+            &["169.254.0.0/16".parse().unwrap()]
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        for host in ["localhost", "127.0.0.1", "::ffff:127.0.0.1"] {
+            assert!(tcp(&Action::Allow, host, addr.port(), &[]).await.is_err());
+        }
+        assert!(udp(&Action::Allow, addr, &[]).await.is_err());
+    }
+
     #[tokio::test]
     async fn no_interface_fallback() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -176,9 +281,17 @@ mod tests {
                 ..Default::default()
             },
         };
-        assert!(tcp(&route, "127.0.0.1", addr.port()).await.is_err());
-        assert!(udp(&route, addr).await.is_err());
-        assert!(tcp(&Action::Allow, "127.0.0.1", addr.port()).await.is_ok());
+        assert!(
+            tcp(&route, "127.0.0.1", addr.port(), &local())
+                .await
+                .is_err()
+        );
+        assert!(udp(&route, addr, &local()).await.is_err());
+        assert!(
+            tcp(&Action::Allow, "127.0.0.1", addr.port(), &local())
+                .await
+                .is_ok()
+        );
     }
     #[tokio::test]
     async fn socks_sends_domain_to_selected_exit() {
@@ -202,7 +315,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        tcp(&route, "test.invalid", 443).await.unwrap();
+        tcp(&route, "test.invalid", 443, &[]).await.unwrap();
         server.await.unwrap()
     }
 }

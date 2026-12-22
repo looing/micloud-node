@@ -302,7 +302,7 @@ impl Request {
                 .await?
                 .next()
                 .context("no address")?;
-            let sock = outbound::udp(action, dest).await?;
+            let sock = outbound::udp(action, dest, &ep.config.private_targets).await?;
             let upload = async {
                 loop {
                     let data = self.up.read(&mut read).await?;
@@ -325,18 +325,18 @@ impl Request {
             };
             return tokio::select! {r=upload=>r,r=download=>r};
         }
-        let remote = outbound::tcp(action, &self.host, self.port).await?;
+        let remote =
+            outbound::tcp(action, &self.host, self.port, &ep.config.private_targets).await?;
         let (mut rd, mut wr) = remote.into_split();
         let upload = async {
+            let mut checked = crate::inspect::Upload::new(session);
             loop {
                 let bytes = self.up.read(&mut read).await?;
                 if bytes.is_empty() {
                     wr.shutdown().await?;
                     return Ok::<_, anyhow::Error>(());
                 }
-                session.pace(0, bytes.len()).await;
-                wr.write_all(&bytes).await?;
-                session.record(0, bytes.len());
+                checked.send(&mut wr, &bytes).await?;
             }
         };
         let download = async {

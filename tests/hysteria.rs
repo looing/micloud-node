@@ -35,6 +35,7 @@ async fn exchange(forward: bool, permitted: bool) -> Result<()> {
         "192.0.2.5/32"
     };
     let mut rt = Runtime::new(ip, vec![trusted.parse()?])?;
+    rt.private_targets.push("127.0.0.1/32".parse().unwrap());
     rt.apply(snapshot(true)?).await?;
     let mut entry = Runtime::new(ip, vec![])?;
     let connect = if forward {

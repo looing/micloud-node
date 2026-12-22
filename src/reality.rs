@@ -335,6 +335,7 @@ pub(crate) async fn vision(
         ensure!(auth == *key.as_bytes(), "invalid Vision header");
         // Vision carries separate 16-bit payload and padding lengths. A single
         // frame may span multiple TLS records. Bound the scratch space per stream.
+        let mut checked = crate::inspect::Upload::new(session);
         let mut chunk = vec![0; 8192];
         loop {
             let mode = reader.read_u8().await?;
@@ -344,9 +345,7 @@ pub(crate) async fn vision(
             while size > 0 {
                 let n = size.min(chunk.len());
                 reader.read_exact(&mut chunk[..n]).await?;
-                session.pace(0, n).await;
-                wr.write_all(&chunk[..n]).await?;
-                session.record(0, n);
+                checked.send(&mut wr, &chunk[..n]).await?;
                 size -= n;
             }
             while padding > 0 {
@@ -359,7 +358,7 @@ pub(crate) async fn vision(
                 break;
             }
         }
-        transfer(reader, wr, session, 0).await
+        checked.copy(reader, wr).await
     };
     let download = async {
         let mut frame = vec![0; 8192];

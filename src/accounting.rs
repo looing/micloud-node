@@ -29,6 +29,9 @@ pub struct Session {
     uid: u64,
     ip: IpAddr,
     speed: f64,
+    pub(crate) blocked_services: u8,
+    started: Instant,
+    last_activity: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -72,6 +75,9 @@ impl Ledger {
             uid: user.id,
             ip,
             speed: user.speed_limit,
+            blocked_services: user.blocked_services,
+            started: Instant::now(),
+            last_activity: Default::default(),
         })
     }
 
@@ -111,65 +117,101 @@ impl Ledger {
         }
     }
 
+    // Persist *all* fresh traffic before the first network operation. An older
+    // unacknowledged batch must never prevent later intervals from reaching disk.
+    async fn stage(&self, machine: u32, nodes: &[u32], dir: &Path) -> Result<Vec<Report>> {
+        let mut ids = nodes.to_vec();
+        ids.extend(self.0.lock().unwrap().traffic.keys().copied());
+        ids.sort_unstable();
+        ids.dedup();
+        let mut current = Vec::with_capacity(ids.len());
+        for id in ids {
+            let mut report = self.take(id, machine);
+            if !report.traffic.is_empty() {
+                // Online snapshots are ephemeral, never replay or spool the clients' IPs.
+                let live = (report.online.take(), report.alive.take());
+                let path = dir.join(format!("{}.json", report.billing_batch));
+                let tmp = path.with_extension("tmp");
+                let persist = async {
+                    use tokio::io::AsyncWriteExt;
+                    let data = serde_json::to_vec(&report)?;
+                    let mut f = fs::File::create(&tmp).await?;
+                    f.write_all(&data).await?;
+                    f.sync_all().await?;
+                    drop(f);
+                    fs::rename(tmp, &path).await?;
+                    Ok::<_, anyhow::Error>(())
+                }
+                .await;
+                if let Err(e) = persist {
+                    self.restore(report);
+                    return Err(e);
+                }
+                (report.online, report.alive) = live;
+            }
+            current.push(report);
+        }
+        Ok(current)
+    }
+
     pub async fn flush(&self, machine: &Machine, nodes: &[u32], dir: &Path) -> Result<()> {
         let dir = dir.join(machine.id.to_string());
         fs::create_dir_all(&dir).await?;
-        let mut pending = fs::read_dir(&dir).await?;
-        let mut blocked = std::collections::HashSet::new();
+        let current = self.stage(machine.id, nodes, &dir).await?;
+        // Bound network time even if one gateway stops replying on a many-node machine.
+        tokio::time::timeout(
+            Duration::from_secs(26),
+            Self::deliver(machine, &dir, current),
+        )
+        .await?
+    }
+
+    async fn deliver(machine: &Machine, dir: &Path, current: Vec<Report>) -> Result<()> {
+        let mut pending = fs::read_dir(dir).await?;
+        let mut failed = false;
+        let fresh: std::collections::HashSet<_> =
+            current.iter().map(|r| r.billing_batch.as_str()).collect();
         while let Some(entry) = pending.next_entry().await? {
             let path = entry.path();
             if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
             }
-            let mut report: Report = serde_json::from_slice(&fs::read(&path).await?)?;
-            ensure!(
-                report.machine_id == machine.id && !report.billing_batch.is_empty(),
-                "invalid billing spool"
-            );
-            report.online = None;
-            report.alive = None;
-            if machine.report(&report).await.is_ok() {
-                fs::remove_file(path).await?;
-            } else {
-                blocked.insert(report.node_id);
-            }
-        }
-        let mut ids = nodes.to_vec();
-        ids.extend(self.0.lock().unwrap().traffic.keys().copied());
-        ids.sort_unstable();
-        ids.dedup();
-        for id in ids {
-            if blocked.contains(&id) {
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if fresh.contains(id) {
                 continue;
             }
-            let report = self.take(id, machine.id);
-            let path = dir.join(format!("{}.json", report.billing_batch));
-            let billed = !report.traffic.is_empty();
-            if billed {
-                let tmp = path.with_extension("tmp");
-                let data = serde_json::to_vec(&report)?;
-                let persist = async {
-                    use tokio::io::AsyncWriteExt;
-                    let mut f = fs::File::create(&tmp).await?;
-                    f.write_all(&data).await?;
-                    f.sync_all().await?;
-                    drop(f);
-                    fs::rename(tmp, &path).await
-                }
-                .await;
-                if let Err(err) = persist {
-                    self.restore(report);
-                    return Err(err.into());
-                }
+            let load = async {
+                let mut report: Report = serde_json::from_slice(&fs::read(&path).await?)?;
+                ensure!(
+                    report.machine_id == machine.id
+                        && !id.is_empty()
+                        && report.billing_batch == id
+                        && !report.traffic.is_empty(),
+                    "invalid billing spool"
+                );
+                report.online = None;
+                report.alive = None;
+                machine.report(&report).await?;
+                fs::remove_file(&path).await?;
+                Ok::<_, anyhow::Error>(())
             }
-            if let Err(err) = machine.report(&report).await {
-                eprintln!("report {id}: {err}");
-                blocked.insert(id);
-            } else if billed {
-                fs::remove_file(path).await?;
+            .await;
+            if let Err(err) = load {
+                eprintln!("billing retry {id}: {err}");
+                failed = true;
             }
         }
-        ensure!(blocked.is_empty(), "reports pending retry");
+        for report in current {
+            if let Err(err) = machine.report(&report).await {
+                eprintln!("report {}: {err}", report.node_id);
+                failed = true;
+            } else if !report.traffic.is_empty() {
+                fs::remove_file(dir.join(format!("{}.json", report.billing_batch))).await?;
+            }
+        }
+        ensure!(!failed, "reports pending retry");
         Ok(())
     }
 }
@@ -191,7 +233,28 @@ impl Session {
         };
         tokio::time::sleep_until(due).await;
     }
+    pub(crate) async fn idle(&self) {
+        let mut at = 0;
+        loop {
+            tokio::time::sleep_until(self.started + Duration::from_secs(at + 300)).await;
+            let latest = self
+                .last_activity
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if latest == at {
+                return;
+            }
+            at = latest;
+        }
+    }
+
     pub fn record(&self, direction: usize, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.last_activity.store(
+            self.started.elapsed().as_secs(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.ledger
             .0
             .lock()
@@ -228,6 +291,42 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn unacked_batch_cannot_block_durable_accounting() {
+        let root = std::env::temp_dir().join(format!("micloud-retry-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("3");
+        fs::create_dir_all(&dir).await.unwrap();
+        let ledger = Ledger::default();
+        let u = User {
+            id: 42,
+            uuid: "u".into(),
+            group_ids: vec![],
+            speed_limit: 0.,
+            device_limit: 0,
+            blocked_services: 0,
+        };
+        let conn = ledger.open(1, &u, "192.0.2.1".parse().unwrap()).unwrap();
+        let mut files = vec![];
+        for size in [500, 900] {
+            conn.record(1, size);
+            let staged = ledger.stage(3, &[1, 1], &dir).await.unwrap();
+            assert_eq!(staged.len(), 1);
+            assert!(staged[0].alive.is_some());
+            files.push(dir.join(format!("{}.json", staged[0].billing_batch)));
+        }
+        assert_ne!(files[0], files[1]);
+        for (file, amount) in files.into_iter().zip([500, 900]) {
+            let r: Report = serde_json::from_slice(&fs::read(&file).await.unwrap()).unwrap();
+            assert_eq!(r.traffic[&42], [0, amount]);
+            assert!(r.online.is_none() && r.alive.is_none());
+            fs::remove_file(file).await.unwrap();
+        }
+        fs::remove_dir(&dir).await.unwrap();
+        conn.record(0, 72);
+        assert!(ledger.stage(3, &[1], &dir).await.is_err());
+        assert_eq!(ledger.take(1, 3).traffic[&42], [72, 0]);
+        fs::remove_dir(root).await.unwrap();
+    }
     #[test]
     fn devices_and_billing() {
         let l = Ledger::default();

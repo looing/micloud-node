@@ -42,6 +42,18 @@ async fn main() -> Result<()> {
             .parse()?,
         trust,
     )?;
+    runtime.private_targets = env::var("MICLOUD_PRIVATE_TARGETS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .context("invalid MICLOUD_PRIVATE_TARGETS")?;
+    anyhow::ensure!(
+        runtime.private_targets.iter().all(|n| n.prefix_len() > 0),
+        "cannot allow all private destinations"
+    );
     let spool = PathBuf::from(env::var("MICLOUD_STATE").unwrap_or_else(|_| "micloud-state".into()));
     let (tx, mut events) = mpsc::channel(1);
     let monitor = machine.clone();
@@ -69,7 +81,15 @@ async fn main() -> Result<()> {
     loop {
         let result = tokio::select! {_= &mut stop=>break, r=machine.snapshot()=>r};
         let applied = match result {
-            Ok(s) => runtime.apply(s).await,
+            Ok(s) => {
+                let ids = s
+                    .nodes
+                    .iter()
+                    .map(|n| n.id)
+                    .chain(s.forwards.iter().map(|f| f.id))
+                    .collect();
+                runtime.apply(s).await.map(|_| machine.applied(Some(ids)))
+            }
             Err(e) => Err(e),
         };
         let delay = match applied {
@@ -80,7 +100,12 @@ async fn main() -> Result<()> {
             }
             Err(err) => {
                 eprintln!("configuration: {err:#}");
-                if last.elapsed() > Duration::from_secs(180) {
+                machine.applied(None);
+                let revoked = err
+                    .downcast_ref::<reqwest::Error>()
+                    .and_then(|e| e.status())
+                    .is_some_and(|s| matches!(s.as_u16(), 401 | 403));
+                if revoked || last.elapsed() > Duration::from_secs(180) {
                     runtime.stop();
                     active.send_replace(Vec::new());
                 }

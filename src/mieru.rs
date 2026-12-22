@@ -330,7 +330,7 @@ async fn serve_one(
     response.body = vec![5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     let remote = if cmd == 1 {
         let action = policy::decide(&ep.config.group_routes, user, &host, Network::Tcp);
-        match outbound::tcp(action, &host, port).await {
+        match outbound::tcp(action, &host, port, &ep.config.private_targets).await {
             Ok(conn) => Some(conn),
             Err(err) => {
                 response.body[1] = 2;
@@ -389,7 +389,7 @@ async fn serve_one(
                 .await?
                 .next()
                 .context("no UDP target")?;
-            let socket = outbound::udp(action, peer).await?;
+            let socket = outbound::udp(action, peer, &ep.config.private_targets).await?;
             session.pace(0, payload.len()).await;
             session.record(0, socket.send(payload).await?);
             let mut body = vec![0; 6];
