@@ -59,6 +59,7 @@ pub async fn serve(
         } else {
             (authenticate(&mut io, &ep).await?, None)
         };
+        ensure!(ep.admits(&user), "unauthorized relay");
         Ok::<_, anyhow::Error>((io, user, ip, vmess, mieru))
     })
     .await??;

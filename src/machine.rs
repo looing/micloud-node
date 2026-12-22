@@ -40,6 +40,29 @@ pub struct Node {
     pub id: u32,
     pub user_set: u32,
     pub config: Config,
+    #[serde(default)]
+    pub relay_listeners: Vec<RelayListener>,
+}
+
+#[derive(Deserialize)]
+pub struct RelayListener {
+    pub port: u16,
+    pub group_ids: Vec<i32>,
+}
+
+impl Node {
+    // Separate entry policies reuse the landing's identity, credentials and accounting.
+    pub(crate) fn listeners(self) -> impl Iterator<Item = (u32, u32, Config)> {
+        let mut out = Vec::with_capacity(self.relay_listeners.len() + 1);
+        for listener in self.relay_listeners {
+            let mut config = self.config.clone();
+            config.server_port = listener.port;
+            config.relay_groups = Some(listener.group_ids);
+            out.push((self.id, self.user_set, config));
+        }
+        out.push((self.id, self.user_set, self.config));
+        out.into_iter()
+    }
 }
 
 #[derive(Deserialize, Clone, PartialEq)]
@@ -50,6 +73,8 @@ pub struct Config {
     #[serde(default)]
     pub obfs: String,
     pub server_port: u16,
+    #[serde(skip)]
+    pub(crate) relay_groups: Option<Vec<i32>>,
     #[serde(default)]
     pub group_routes: Vec<Rule>,
     #[serde(default)]
@@ -99,6 +124,18 @@ impl Snapshot {
                 node.config.server_port > 0 && ports.insert(node.config.server_port),
                 "invalid or duplicate listener"
             );
+            for listener in &mut node.relay_listeners {
+                ensure!(
+                    listener.port > 0 && ports.insert(listener.port),
+                    "invalid or duplicate relay port"
+                );
+                ensure!(
+                    listener.group_ids.iter().all(|id| *id >= 0),
+                    "invalid relay group"
+                );
+                listener.group_ids.sort_unstable();
+                listener.group_ids.dedup();
+            }
             for r in &mut node.config.group_routes {
                 r.validate()?
             }

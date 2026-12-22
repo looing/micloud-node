@@ -8,19 +8,25 @@ use tokio::{
     time::timeout,
 };
 
-async fn exchange(forward: bool) -> Result<()> {
+async fn exchange(forward: bool, permitted: bool) -> Result<()> {
     let key = "a9179d3f-c863-4068-97e3-60efc6c02e7c";
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let ip = "127.0.0.1".parse::<std::net::IpAddr>()?;
     let port = UdpSocket::bind((ip, 0)).await?.local_addr()?.port();
+    let alias = UdpSocket::bind((ip, 0)).await?.local_addr()?.port();
+    let listeners = if forward {
+        json!([{"port":alias,"group_ids":[9]}])
+    } else {
+        json!([])
+    };
     let cfg = json!({"protocol":"hysteria","server_port":port,"version":2,"cert_config":{"cert_mode":"content","cert_content":cert.cert.pem(),"key_content":cert.key_pair.serialize_pem()}});
     let snapshot = |relay_only: bool| -> Result<Snapshot> {
         let mut config = cfg.clone();
-        config["networkSettings"] = json!({"acceptProxyProtocol": relay_only});
+        config["networkSettings"] = json!({"acceptProxyProtocol": relay_only && !forward});
         Ok(serde_json::from_value(json!({
             "machine_id":1,
-            "nodes":[{"id":7,"user_set":7,"config":config}],
-            "users":{"7":[{"id":19,"uuid":key,"speed_limit":0,"device_limit":1,"blocked_services":3}]}
+            "nodes":[{"id":7,"user_set":7,"config":config,"relay_listeners":listeners}],
+            "users":{"7":[{"id":19,"uuid":key,"group_ids":[if permitted {9} else {4}],"speed_limit":0,"device_limit":1,"blocked_services":3}]}
         }))?)
     };
     let trusted = if forward {
@@ -33,7 +39,7 @@ async fn exchange(forward: bool) -> Result<()> {
     let mut entry = Runtime::new(ip, vec![])?;
     let connect = if forward {
         let ingress = UdpSocket::bind((ip, 0)).await?.local_addr()?.port();
-        entry.apply(serde_json::from_value(json!({"machine_id":2,"nodes":[],"users":{},"forwards":[{"id":8,"listen":ingress,"host":"127.0.0.1","port":port,"udp":true}]}))?).await?;
+        entry.apply(serde_json::from_value(json!({"machine_id":2,"nodes":[],"users":{},"forwards":[{"id":8,"listen":ingress,"host":"127.0.0.1","port":alias,"udp":true}]}))?).await?;
         ingress
     } else {
         port
@@ -76,6 +82,12 @@ async fn exchange(forward: bool) -> Result<()> {
         .await?;
     auth.finish().await?;
     let response = auth.recv_response().await?;
+    if !permitted {
+        assert_eq!(response.status().as_u16(), 404);
+        conn.close(0u32.into(), b"denied");
+        job.abort();
+        return Ok(());
+    }
     assert_eq!(response.status().as_u16(), 233);
     assert_eq!(response.headers()["hysteria-udp"], "true");
     let echo = TcpListener::bind((ip, 0)).await?;
@@ -122,8 +134,8 @@ async fn exchange(forward: bool) -> Result<()> {
 }
 #[tokio::test]
 async fn direct_and_forwarded_quic() -> Result<()> {
-    for via in [false, true] {
-        timeout(Duration::from_secs(12), exchange(via)).await??;
+    for (via, allowed) in [(false, true), (true, true), (true, false)] {
+        timeout(Duration::from_secs(12), exchange(via, allowed)).await??;
     }
     Ok(())
 }

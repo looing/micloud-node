@@ -133,3 +133,70 @@ async fn trojan_and_anytls_over_real_tls() {
         }).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn relay_uses_landing_account_and_revokes_restricted_sessions() {
+    timeout(Duration::from_secs(6), async {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = unused().await;
+        let alias = unused().await;
+        let policy = |port: u16, groups: Vec<i32>, member: i32| {
+            let mut s = snap(json!({"protocol":"vless","server_port":base}), true);
+            s.users.get_mut(&10).unwrap()[0].group_ids = vec![4, member];
+            s.nodes[0]
+                .relay_listeners
+                .push(micloud_node::machine::RelayListener {
+                    port,
+                    group_ids: groups,
+                });
+            s
+        };
+        let ip = "127.0.0.1".parse().unwrap();
+        let mut rt = Runtime::new(ip, vec!["127.0.0.1/32".parse().unwrap()]).unwrap();
+        assert!(rt.apply(policy(base, vec![9], 9)).await.is_err());
+        assert!(
+            Runtime::new(ip, vec![])
+                .unwrap()
+                .apply(policy(alias, vec![9], 9))
+                .await
+                .is_err()
+        );
+        rt.apply(policy(alias, vec![9], 4)).await.unwrap();
+        assert_eq!(rt.ids(), vec![10]);
+        let echo_port = echo.local_addr().unwrap().port();
+        let connect = |port| async move {
+            let mut client = TcpStream::connect((ip, port)).await.unwrap();
+            let mut data = proxy_protocol::encode(
+                "192.0.2.55:1000".parse().unwrap(),
+                client.peer_addr().unwrap(),
+                false,
+            );
+            data.extend(vless(echo_port, 1));
+            data.extend(b"test");
+            client.write_all(&data).await.unwrap();
+            client
+        };
+        let mut buf = [0; 4];
+        let mut denied = connect(alias).await;
+        assert_eq!(denied.read(&mut buf).await.unwrap_or(0), 0);
+        let mut regular = connect(base).await;
+        let (mut remote, _) = echo.accept().await.unwrap();
+        remote.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"test");
+        rt.apply(policy(alias, vec![9, 4, 4], 4)).await.unwrap();
+        let mut allowed = connect(alias).await;
+        let (mut second, _) = echo.accept().await.unwrap();
+        second.read_exact(&mut buf).await.unwrap();
+        allowed.read_exact(&mut buf[..2]).await.unwrap();
+        assert_eq!(&buf[..2], b"\0\0");
+        rt.apply(policy(alias, vec![], 4)).await.unwrap();
+        assert_eq!(allowed.read(&mut buf).await.unwrap_or(0), 0);
+        let mut denied = connect(alias).await;
+        assert_eq!(denied.read(&mut buf).await.unwrap_or(0), 0);
+        remote.write_all(b"ok").await.unwrap();
+        regular.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"\0\0ok");
+    })
+    .await
+    .unwrap();
+}

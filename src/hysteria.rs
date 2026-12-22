@@ -198,7 +198,8 @@ async fn accept(
                     && req.uri().path() == "/auth"
             })
             .and_then(|password| ep.accounts.anytls.get(&anytls::password_digest(password)))
-            .map(|id| ep.accounts.by_id[id].clone());
+            .map(|id| ep.accounts.by_id[id].clone())
+            .filter(|user| ep.admits(user));
         let Some(user) = user else {
             stream
                 .send_response(http::Response::builder().status(404).body(())?)

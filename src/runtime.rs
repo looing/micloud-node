@@ -84,6 +84,14 @@ impl std::ops::Deref for Endpoint {
 }
 
 impl Endpoint {
+    pub(crate) fn admits(&self, user: &User) -> bool {
+        self.config.relay_groups.as_ref().is_none_or(|groups| {
+            user.group_ids
+                .iter()
+                .any(|id| groups.binary_search(id).is_ok())
+        })
+    }
+
     fn build(id: u32, c: Config, accounts: Arc<Accounts>, trust: Arc<Vec<IpNet>>) -> Result<Self> {
         ensure!(
             matches!(
@@ -123,7 +131,7 @@ impl Endpoint {
                 "expected Hysteria 2 without obfuscation"
             );
         }
-        let expect_proxy = c.transport["acceptProxyProtocol"] == true;
+        let expect_proxy = c.relay_groups.is_some() || c.transport["acceptProxyProtocol"] == true;
         ensure!(
             !expect_proxy || !trust.is_empty(),
             "PROXY protocol requires trusted sources"
@@ -211,10 +219,14 @@ impl Runtime {
         self.forwards = Default::default();
     }
     pub fn ids(&self) -> Vec<u32> {
-        self.listeners
+        let mut ids: Vec<_> = self
+            .listeners
             .values()
             .map(|l| l.policy.borrow().id)
-            .collect()
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
     pub async fn apply(&mut self, mut snap: Snapshot) -> Result<()> {
         snap.validate(snap.machine_id)?;
@@ -233,15 +245,14 @@ impl Runtime {
             Quic(crate::hysteria::Server),
         }
         let mut prepared = HashMap::new();
-        for node in snap.nodes {
-            let port = node.config.server_port;
-            let ep = Endpoint::build(
-                node.id,
-                node.config,
-                accounts[&node.user_set].clone(),
-                self.trust.clone(),
-            )
-            .with_context(|| format!("node {}", node.id))?;
+        for (id, set, config) in snap
+            .nodes
+            .into_iter()
+            .flat_map(crate::machine::Node::listeners)
+        {
+            let port = config.server_port;
+            let ep = Endpoint::build(id, config, accounts[&set].clone(), self.trust.clone())
+                .with_context(|| format!("node {id} port {port}"))?;
             let quic = ep.config.protocol == "hysteria";
             let new = if self.listeners.contains_key(&(port, quic)) {
                 None
