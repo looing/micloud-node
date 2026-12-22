@@ -1,0 +1,78 @@
+name: Rust node release
+
+on:
+  push:
+    tags: ['rust-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.event.deleted == false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check package version and architecture
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup override set stable
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name=="micloud-node") | .version')
+          test "$GITHUB_REF_NAME" = "rust-v$version"
+      - name: Test
+        run: |
+          cargo test --locked
+          python3 -I -B tests/observe.py
+      - name: Build and verify Linux bundle
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          test "$(target/release/micloud-node --version)" = "micloud-node-rs ${GITHUB_REF_NAME#rust-v}"
+          bash deploy/package.sh
+          mkdir check
+          tar -xzf "micloud-node-rs-linux-$(uname -m).tar.gz" -C check
+          (cd check && sha256sum -c SHA256SUMS && bash -n install-machine.sh)
+          python3 tests/machine_smoke.py check/micloud-node
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-linux-${{ matrix.arch }}
+          path: micloud-node-rs-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rust-linux-*
+          merge-multiple: true
+          path: dist
+      - name: Publish Rust prerelease without changing the Go latest release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum micloud-node-rs-linux-{x86_64,aarch64}.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
+            --verify-tag --prerelease --latest=false \
+            --title "miCloud Node Rust ${GITHUB_REF_NAME#rust-v}" \
+            --notes "Linux 机器模式试用包。先核对 uname -m，验证 SHA256SUMS。现有 v2 机器接口请显式指定 --machine-api legacy 并先执行 --check。详见 [单机试用和回退说明]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/MACHINE-RUST.md)。" \
+            SHA256SUMS micloud-node-rs-linux-{x86_64,aarch64}.tar.gz
