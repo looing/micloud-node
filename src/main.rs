@@ -137,6 +137,7 @@ async fn main() -> Result<()> {
         println!("configuration valid (check only, no listeners, monitoring or billing)");
         return Ok(());
     }
+    let log_listeners = logs.info_enabled();
     let _logging = logs.start(runtime.ledger.clone())?;
     let spool = PathBuf::from(env::var("MICLOUD_STATE").unwrap_or_else(|_| "micloud-state".into()));
     let (tx, mut events) = mpsc::channel(1);
@@ -240,7 +241,7 @@ async fn main() -> Result<()> {
         if healthy && (running != previous || applied_at == 0) {
             applied_at = checked_at;
         }
-        if running != previous {
+        if log_listeners && running != previous {
             for row in &running {
                 if !previous.contains(row) {
                     eprintln!(
@@ -260,8 +261,8 @@ async fn main() -> Result<()> {
                     eprintln!("listener stopped node={} port={}", old.id, old.port);
                 }
             }
-            previous = running;
         }
+        previous = running;
         if errors != prior_errors {
             for (id, reason) in &errors {
                 if prior_errors.get(id) != Some(reason) {

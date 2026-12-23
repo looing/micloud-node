@@ -28,6 +28,10 @@ pub struct Settings {
     interval: Duration,
 }
 impl Settings {
+    pub fn info_enabled(&self) -> bool {
+        self.level >= Level::Info
+    }
+
     pub fn from_env() -> Result<Self> {
         fn value(key: &str, default: &str) -> Result<String> {
             match env::var(key) {
