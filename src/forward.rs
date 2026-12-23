@@ -41,6 +41,12 @@ impl Drop for Worker {
 }
 
 impl Forwards {
+    pub(crate) fn retain_ids(&mut self, ids: &std::collections::HashSet<u32>) {
+        self.0.retain(|_, worker| {
+            ids.contains(&worker.rule.borrow().id) && !worker.handle.is_finished()
+        });
+    }
+
     pub async fn apply(&mut self, bind: IpAddr, rules: Vec<Forward>) -> Result<()> {
         enum Bound {
             Tcp(TcpListener),
@@ -184,13 +190,22 @@ mod tests {
         timeout(Duration::from_secs(5), async {
             let ip: IpAddr = "127.0.0.1".parse().unwrap();
             let mut f = Forwards::default();
-            let listen = TcpListener::bind((ip, 0))
-                .await
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            let udp = UdpSocket::bind((ip, 0)).await.unwrap();
+            // A free UDP port may be reserved for TCP on Windows (and vice versa).
+            async fn pair(ip: IpAddr) -> (TcpListener, UdpSocket) {
+                for _ in 0..32 {
+                    // The OS allocator can return a contiguous excluded UDP range.
+                    let port = rand::random_range(12000u16..49000);
+                    let Ok(tcp) = TcpListener::bind((ip, port)).await else {
+                        continue;
+                    };
+                    if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                        return (tcp, udp);
+                    }
+                }
+                panic!("no shared TCP/UDP test port")
+            }
+            let (stream, udp) = pair(ip).await;
+            let listen = pair(ip).await.0.local_addr().unwrap().port();
             let mut rule = Forward {
                 id: 11,
                 listen,
@@ -201,7 +216,7 @@ mod tests {
             };
             f.apply(ip, vec![rule.clone()]).await.unwrap();
             assert!(f.0.contains_key(&(listen, false)) && f.0.contains_key(&(listen, true)));
-            let stream = TcpListener::bind((ip, rule.port)).await.unwrap();
+
             let _source = TcpStream::connect((ip, listen)).await.unwrap();
             let _accepted = stream.accept().await.unwrap();
             let client = UdpSocket::bind((ip, 0)).await.unwrap();

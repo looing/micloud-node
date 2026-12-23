@@ -189,7 +189,7 @@ impl AsyncUdpSocket for Socket {
         Poll::Ready(Ok(n))
     }
 }
-fn config(ep: &Endpoint) -> Result<quinn::ServerConfig> {
+pub(crate) fn config(ep: &Endpoint) -> Result<quinn::ServerConfig> {
     let mut tls = ep
         .tls
         .as_ref()
@@ -234,7 +234,7 @@ impl Server {
                     if changed.is_err(){return}
                     let ep=rx.borrow_and_update();
                     *self.socket.mask.write().unwrap()=Salamander::from_endpoint(&ep);
-                    self.endpoint.set_server_config(config(&ep).ok());
+                    match config(&ep) {Ok(cfg)=>self.endpoint.set_server_config(Some(cfg)),Err(_)=>{eprintln!("node {} QUIC configuration failed",ep.id);return}}
                 }
                 _=gc.tick()=>self.socket.origins.lock().unwrap().retain(|_,(_,t)|t.elapsed()<Duration::from_secs(120)),
                 _=clients.join_next(),if !clients.is_empty()=>{}

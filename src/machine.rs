@@ -45,10 +45,12 @@ pub struct Machine {
     base: Url,
     token: String,
     client: Client,
+    runtime: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
+    backlog: std::sync::Arc<std::sync::Mutex<[u64; 4]>>,
     applied: std::sync::Arc<std::sync::Mutex<Option<Vec<u32>>>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct Snapshot {
     pub machine_id: u32,
     pub nodes: Vec<Node>,
@@ -57,7 +59,7 @@ pub struct Snapshot {
     pub users: HashMap<u32, Vec<User>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct Node {
     pub id: u32,
     pub user_set: u32,
@@ -66,7 +68,7 @@ pub struct Node {
     pub relay_listeners: Vec<RelayListener>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct RelayListener {
     pub port: u16,
     pub group_ids: Vec<i32>,
@@ -89,6 +91,9 @@ impl Node {
 
 #[derive(Deserialize, Clone, PartialEq)]
 pub struct Config {
+    // Taken out before comparing connection policies; an admin-only edit must not kick users.
+    #[serde(default)]
+    pub config_revision: u32,
     pub protocol: String,
     #[serde(default)]
     pub version: u8,
@@ -230,6 +235,17 @@ async fn receive<T: serde::de::DeserializeOwned>(
     req: reqwest::RequestBuilder,
     remaining: &mut usize,
 ) -> Result<T> {
+    let budget = std::sync::atomic::AtomicUsize::new(*remaining);
+    let result = receive_shared(req, &budget).await;
+    *remaining = budget.into_inner();
+    result
+}
+
+async fn receive_shared<T: serde::de::DeserializeOwned>(
+    req: reqwest::RequestBuilder,
+    budget: &std::sync::atomic::AtomicUsize,
+) -> Result<T> {
+    use std::sync::atomic::Ordering::Relaxed;
     let mut res = req.send().await?.error_for_status()?;
     ensure!(
         res.status().is_success(),
@@ -239,10 +255,12 @@ async fn receive<T: serde::de::DeserializeOwned>(
     let mut buf = Vec::new();
     while let Some(chunk) = res.chunk().await? {
         ensure!(
-            chunk.len() <= *remaining,
+            budget
+                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(chunk.len()))
+                .is_ok(),
             "Gateway response budget exceeded"
         );
-        *remaining -= chunk.len();
+
         buf.extend(chunk);
     }
     serde_json::from_slice(&buf)
@@ -283,7 +301,9 @@ impl Machine {
             base,
             token,
             client,
+            runtime: Default::default(),
             applied: Default::default(),
+            backlog: Default::default(),
         })
     }
     fn url(&self, path: &str) -> Url {
@@ -292,6 +312,22 @@ impl Machine {
         u.query_pairs_mut()
             .append_pair("machine_id", &self.id.to_string());
         u
+    }
+    // Inventory/auth errors are machine-wide. Per-node reads are isolated.
+    pub async fn refresh(&self) -> Result<(Snapshot, HashMap<u32, &'static str>)> {
+        if self.api == MachineApi::Legacy {
+            return self.refresh_legacy().await;
+        }
+        let mut remaining = SNAPSHOT_LIMIT;
+        let s: Snapshot = receive(
+            self.client
+                .get(self.url("machine/snapshot"))
+                .bearer_auth(&self.token),
+            &mut remaining,
+        )
+        .await?;
+        ensure!(s.machine_id == self.id, "wrong machine");
+        Ok((s, HashMap::new()))
     }
     pub async fn snapshot(&self) -> Result<Snapshot> {
         let mut remaining = SNAPSHOT_LIMIT;
@@ -327,8 +363,14 @@ impl Machine {
     }
 
     // A snapshot download is not a successful bind. Publish only confirmed listeners.
+    pub fn set_backlog(&self, value: [u64; 4]) {
+        *self.backlog.lock().unwrap() = value;
+    }
     pub fn applied(&self, ids: Option<Vec<u32>>) {
         *self.applied.lock().unwrap() = ids;
+    }
+    pub fn report_runtime(&self, report: Value) {
+        *self.runtime.lock().unwrap() = Some(report);
     }
     pub async fn monitor(&self, events: mpsc::Sender<()>) {
         let mut sample = Monitor::new();
@@ -354,8 +396,21 @@ impl Machine {
         let mut versions = Value::Null;
         loop {
             let mut metrics = sample.sample();
+            metrics["remoteOps"] = json!(false);
+            let [pending, bytes, age, held] = *self.backlog.lock().unwrap();
+            metrics["billingPending"] = json!(pending);
+            metrics["billingBytes"] = json!(bytes);
+            metrics["billingAge"] = json!(age);
+            metrics["billingHeld"] = json!(held);
             metrics["applied"] = json!(*self.applied.lock().unwrap());
-            let message = Message::Text(metrics.to_string().into());
+            metrics["runtime"] = json!(*self.runtime.lock().unwrap());
+            let mut payload = metrics.to_string();
+            // Retain the existing monitor channel even for oversized inventories.
+            if payload.len() > 65536 {
+                metrics["runtime"] = Value::Null;
+                payload = metrics.to_string();
+            }
+            let message = Message::Text(payload.into());
             timeout(Duration::from_secs(10), ws.send(message)).await??;
             let frame = timeout(Duration::from_secs(15), ws.next())
                 .await?
@@ -475,12 +530,14 @@ mod tests {
         .unwrap();
         let (tx, mut rx) = mpsc::channel(1);
         m.applied(Some(vec![5, 11]));
+        m.report_runtime(json!({"nodes":[{"id":5,"protocol":"vmess"}]}));
         let client = tokio::spawn(async move { m.monitor(tx).await });
         let (c, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(c).await.unwrap();
         let sample: Value =
             serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
         assert!(sample["memTotal"].as_u64().unwrap() > 0 && sample["watch"] == true);
+        assert_eq!(sample["runtime"]["nodes"][0]["protocol"], "vmess");
         assert_eq!(sample["applied"], json!([5, 11]));
         ws.send(Message::Text(r#"{"versions":["4","8"]}"#.into()))
             .await

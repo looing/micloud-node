@@ -68,6 +68,112 @@ impl From<Account> for User {
 }
 
 impl Machine {
+    pub(super) async fn refresh_legacy(&self) -> Result<(Snapshot, HashMap<u32, &'static str>)> {
+        use futures_util::{StreamExt, stream};
+        let auth = json!({"machine_id":self.id,"token":self.token});
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+        let mut remaining = super::SNAPSHOT_LIMIT;
+        let inventory: Inventory = receive(
+            self.client.post(self.url("machine/nodes")).json(&auth),
+            &mut remaining,
+        )
+        .await
+        .context("machine inventory")?;
+        let mut errors = HashMap::new();
+        ensure!(
+            inventory
+                .nodes
+                .iter()
+                .all(|n| n.id != 0 && errors.insert(n.id, "fetch").is_none()),
+            "invalid inventory"
+        );
+        let mut result = Snapshot {
+            machine_id: self.id,
+            nodes: vec![],
+            users: HashMap::new(),
+            forwards: vec![],
+        };
+        let budget = std::sync::atomic::AtomicUsize::new(remaining);
+        let mut reads = stream::iter(inventory.nodes)
+            .map(|entry| async {
+                let id = entry.id;
+                (id, self.read_node(entry, &budget).await)
+            })
+            .buffer_unordered(3);
+        while let Ok(Some((id, value))) = tokio::time::timeout_at(deadline, reads.next()).await {
+            match value {
+                Ok((config, accounts)) => {
+                    errors.remove(&id);
+                    Self::append(&mut result, id, config, accounts);
+                }
+                Err(e)
+                    if e.downcast_ref::<reqwest::Error>()
+                        .and_then(|e| e.status())
+                        .is_some_and(|s| matches!(s.as_u16(), 401 | 403)) =>
+                {
+                    errors.insert(id, "denied");
+                }
+                _ => {}
+            }
+        }
+        result.nodes.sort_by_key(|n| n.id);
+        Ok((result, errors))
+    }
+
+    fn append(s: &mut Snapshot, id: u32, config: Config, accounts: Vec<User>) {
+        let user_set = s
+            .users
+            .iter()
+            .find(|(_, list)| **list == accounts)
+            .map(|(&k, _)| k)
+            .unwrap_or_else(|| {
+                s.users.insert(id, accounts);
+                id
+            });
+        s.nodes.push(Node {
+            id,
+            user_set,
+            config,
+            relay_listeners: vec![],
+        });
+    }
+
+    async fn read_node(
+        &self,
+        entry: Entry,
+        budget: &std::sync::atomic::AtomicUsize,
+    ) -> Result<(Config, Vec<User>)> {
+        let Entry { id, protocol } = entry;
+        let auth = json!({"machine_id":self.id,"token":self.token});
+
+        let get = |path| {
+            let mut url = self.url(path);
+            url.query_pairs_mut()
+                .append_pair("node_id", &id.to_string());
+            self.client
+                .get(url)
+                .header(reqwest::header::CACHE_CONTROL, "no-cache, no-store")
+                .json(&auth)
+        };
+        let settings: Settings = super::receive_shared(get("config"), budget)
+            .await
+            .with_context(|| format!("legacy config for node {id}"))?;
+        ensure!(
+            settings.config.protocol == protocol,
+            "legacy protocol mismatch for node {id}"
+        );
+        ensure!(
+            unused(&settings.custom_outbounds) && unused(&settings.custom_route_rules),
+            "node {id} uses unsupported custom routing"
+        );
+        let roster: Roster = super::receive_shared(get("user"), budget)
+            .await
+            .with_context(|| format!("legacy users for node {id}"))?;
+        let accounts: Vec<User> = roster.users.into_iter().map(User::from).collect();
+
+        Ok((settings.config, accounts))
+    }
+
     pub(super) async fn legacy_snapshot(&self, remaining: &mut usize) -> Result<Snapshot> {
         // The old middleware reads JSON on GET as well as POST. Keep machine
         // secrets out of access logs, and never let a proxy cache a roster.
@@ -86,54 +192,20 @@ impl Machine {
                 .all(|n| n.id != 0 && seen.insert(n.id)),
             "invalid legacy inventory"
         );
-        let mut users: HashMap<u32, Vec<User>> = HashMap::new();
-        let mut nodes = Vec::new();
-        for Entry { id, protocol } in inventory.nodes {
-            let get = |path| {
-                let mut url = self.url(path);
-                url.query_pairs_mut()
-                    .append_pair("node_id", &id.to_string());
-                self.client
-                    .get(url)
-                    .header(reqwest::header::CACHE_CONTROL, "no-cache, no-store")
-                    .json(&auth)
-            };
-            let settings: Settings = receive(get("config"), remaining)
-                .await
-                .with_context(|| format!("legacy config for node {id}"))?;
-            ensure!(
-                settings.config.protocol == protocol,
-                "legacy protocol mismatch for node {id}"
-            );
-            ensure!(
-                unused(&settings.custom_outbounds) && unused(&settings.custom_route_rules),
-                "node {id} uses unsupported custom routing"
-            );
-            let roster: Roster = receive(get("user"), remaining)
-                .await
-                .with_context(|| format!("legacy users for node {id}"))?;
-            let accounts: Vec<User> = roster.users.into_iter().map(User::from).collect();
-            // Reuse one index only if credentials, limits and permissions all match.
-            let user_set = match users.iter().find(|(_, list)| **list == accounts) {
-                Some((&set, _)) => set,
-                None => {
-                    users.insert(id, accounts);
-                    id
-                }
-            };
-            nodes.push(Node {
-                id,
-                user_set,
-                config: settings.config,
-                relay_listeners: vec![],
-            });
-        }
-        Ok(Snapshot {
+        let mut s = Snapshot {
             machine_id: self.id,
-            nodes,
-            users,
+            nodes: vec![],
+            users: HashMap::new(),
             forwards: vec![],
-        })
+        };
+        let budget = std::sync::atomic::AtomicUsize::new(*remaining);
+        for entry in inventory.nodes {
+            let id = entry.id;
+            let (config, accounts) = self.read_node(entry, &budget).await?;
+            Self::append(&mut s, id, config, accounts);
+        }
+        *remaining = budget.into_inner();
+        Ok(s)
     }
 
     pub(super) fn legacy_report<T: Serialize>(

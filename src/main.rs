@@ -154,6 +154,7 @@ async fn main() -> Result<()> {
             if let Err(err) = ledger.flush(&gateway, &ids, &spool).await {
                 eprintln!("billing: {}", micloud_node::logging::reason(&err))
             }
+            gateway.set_backlog(ledger.backlog());
             if stopped {
                 break;
             }
@@ -161,19 +162,35 @@ async fn main() -> Result<()> {
     });
     let mut last = Instant::now();
     let mut healthy = false;
+    let mut previous = Vec::new();
+    let mut prior_errors = std::collections::HashMap::new();
+    let mut applied_at = 0u64;
+    let clock = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    };
     let stop = shutdown();
     tokio::pin!(stop);
     loop {
-        let result = tokio::select! {_= &mut stop=>break, r=machine.snapshot()=>r};
+        let result = tokio::select! {_= &mut stop=>break, r=machine.refresh()=>r};
+        let fetched = result.is_ok();
+        let mut failure = "";
+        let mut errors = std::collections::HashMap::new();
         let applied = match result {
-            Ok(s) => {
-                let ids = s
-                    .nodes
-                    .iter()
-                    .map(|n| n.id)
-                    .chain(s.forwards.iter().map(|f| f.id))
-                    .collect();
-                runtime.apply(s).await.map(|_| machine.applied(Some(ids)))
+            Ok((s, bad)) => {
+                let forward_ids: Vec<_> = s.forwards.iter().map(|f| f.id).collect();
+                runtime.reconcile(s, bad).await.map(|failed| {
+                    errors = failed;
+                    let confirmed = runtime
+                        .ids()
+                        .into_iter()
+                        .chain(forward_ids)
+                        .filter(|id| !errors.contains_key(id))
+                        .collect();
+                    machine.applied(Some(confirmed))
+                })
             }
             Err(e) => Err(e),
         };
@@ -181,14 +198,29 @@ async fn main() -> Result<()> {
             Ok(()) => {
                 last = Instant::now();
                 let ids = runtime.ids();
-                if !healthy || ids != *active.borrow() {
+                // The upgrade script consumes the exact readiness marker. Never
+                // advertise a partially loaded inventory as a successful upgrade.
+                let ready = errors.is_empty() && (api != MachineApi::Legacy || !ids.is_empty());
+                if ready && (!healthy || ids != *active.borrow()) {
                     eprintln!("configuration applied, active landing nodes {ids:?}");
+                } else if !ready && (healthy || errors != prior_errors || ids != *active.borrow()) {
+                    eprintln!("configuration incomplete, active landing nodes {ids:?}");
                 }
-                healthy = true;
+                healthy = ready;
                 active.send_replace(ids);
-                60
+                if errors.is_empty() { 60 } else { 10 }
             }
             Err(err) => {
+                failure = if !fetched {
+                    "fetch"
+                } else if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+                {
+                    "port_busy"
+                } else {
+                    "apply"
+                };
                 eprintln!("configuration: {err:#}");
                 healthy = false;
                 machine.applied(None);
@@ -203,6 +235,45 @@ async fn main() -> Result<()> {
                 10
             }
         };
+        let checked_at = clock();
+        let running = runtime.running();
+        if healthy && (running != previous || applied_at == 0) {
+            applied_at = checked_at;
+        }
+        if running != previous {
+            for row in &running {
+                if !previous.contains(row) {
+                    eprintln!(
+                        "listener active node={} protocol={} network={} security={} vision={} port={} revision={}",
+                        row.id,
+                        row.protocol,
+                        row.network,
+                        row.security,
+                        row.vision,
+                        row.port,
+                        row.revision
+                    );
+                }
+            }
+            for old in &previous {
+                if !running.iter().any(|row| row.id == old.id) {
+                    eprintln!("listener stopped node={} port={}", old.id, old.port);
+                }
+            }
+            previous = running;
+        }
+        if errors != prior_errors {
+            for (id, reason) in &errors {
+                if prior_errors.get(id) != Some(reason) {
+                    eprintln!("node {id} configuration failed: {reason}")
+                }
+            }
+            prior_errors = errors.clone();
+        }
+        let details = runtime.status(checked_at, &errors);
+        machine.report_runtime(serde_json::json!({
+            "checkedAt":checked_at, "appliedAt":applied_at, "error":failure, "nodes":previous,"details":details
+        }));
         tokio::select! {_= &mut stop=>break,_=sleep(Duration::from_secs(delay))=>{},Some(())=events.recv()=>{}}
     }
     runtime.stop();

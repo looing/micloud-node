@@ -119,13 +119,18 @@ def errors(start, end, nodes=None):
     return counts
 
 def backlog(now):
-    count = size = age = 0
+    count = size = age = held = 0
     with os.scandir(STATE) as dirs:
         for d in dirs:
             if not d.name.isdigit() or not d.is_dir(follow_symlinks=False):
                 continue
             with os.scandir(d.path) as files:
                 for f in files:
+                    if f.name.endswith(".hold") and f.is_file(follow_symlinks=False):
+                        held += 1
+                        if held + count >= 10000:
+                            return dict(files=count, bytes=size, oldest_s=age, held=held, capped=True)
+                        continue
                     if not f.name.endswith(".json") or not f.is_file(follow_symlinks=False):
                         continue
                     try:
@@ -135,9 +140,9 @@ def backlog(now):
                     count += 1
                     size += st.st_size
                     age = max(age, int(now - st.st_mtime))
-                    if count >= 10000:
-                        return dict(files=count, bytes=size, oldest_s=age, capped=True)
-    return dict(files=count, bytes=size, oldest_s=age)
+                    if count + held >= 10000:
+                        return dict(files=count, bytes=size, oldest_s=age, held=held, capped=True)
+    return dict(files=count, bytes=size, oldest_s=age, held=held)
 
 def process(row, previous, now):
     info = status()

@@ -7,7 +7,11 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ipnet::IpNet;
 use sha2::{Digest, Sha224};
-use std::{collections::HashMap, net::IpAddr, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+    sync::Arc,
+};
 use tokio::{
     net::TcpListener,
     sync::watch,
@@ -77,6 +81,7 @@ pub(crate) struct Endpoint {
     pub encryption: Option<Arc<rust_xhttp::vless::encryption::Server>>,
     pub xhttp: Option<Arc<crate::xhttp::Hub>>,
     material: Option<[u8; 32]>,
+    expires: Option<i64>,
     pub reality: Option<crate::reality::Reality>,
     pub trust: Arc<Vec<IpNet>>,
     pub expect_proxy: bool,
@@ -240,6 +245,7 @@ impl Endpoint {
             xhttp,
             encryption,
             material: None,
+            expires: None,
             reality,
             trust,
             expect_proxy,
@@ -257,6 +263,11 @@ impl Endpoint {
     }
     fn install(&mut self, pair: &crate::acme::Pair) -> Result<()> {
         let (chain, key) = pair.parse()?;
+        self.expires = chain.first().and_then(|der| {
+            x509_parser::parse_x509_certificate(der)
+                .ok()
+                .map(|(_, cert)| cert.validity().not_after.timestamp() * 1000)
+        });
         self.material = Some(sha2::Sha256::digest(pair.cert.as_bytes()).into());
         #[allow(deprecated)]
         let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -285,7 +296,19 @@ impl Endpoint {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Running {
+    pub id: u32,
+    pub revision: u32,
+    pub port: u16,
+    pub protocol: String,
+    pub network: String,
+    pub security: &'static str,
+    pub vision: bool,
+}
+
 struct Listener {
+    revision: u32,
     policy: watch::Sender<Arc<Endpoint>>,
     handle: JoinHandle<()>,
 }
@@ -304,6 +327,8 @@ pub struct Runtime {
     listeners: HashMap<(u16, bool), Listener>,
     forwards: crate::forward::Forwards,
     certificates: crate::acme::Manager,
+    failures: HashMap<u32, tokio::time::Instant>,
+    changed: HashMap<u32, (Running, u64)>,
 }
 impl Runtime {
     pub async fn configure_network(&mut self, source: String, refresh: bool) -> Result<()> {
@@ -324,11 +349,56 @@ impl Runtime {
             listeners: HashMap::new(),
             forwards: Default::default(),
             certificates: Default::default(),
+            failures: Default::default(),
+            changed: Default::default(),
         })
     }
     pub fn stop(&mut self) {
         self.listeners.clear();
+        self.changed.clear();
+        self.failures.clear();
         self.forwards = Default::default();
+    }
+    // Report the committed landing policy, never the pending snapshot or relay aliases.
+    pub fn running(&self) -> Vec<Running> {
+        let mut out = Vec::new();
+        for (&(port, quic), listener) in &self.listeners {
+            let ep = listener.policy.borrow();
+            let c = &ep.config;
+            if listener.handle.is_finished()
+                || c.relay_groups.is_some()
+                || quic != (c.protocol == "hysteria")
+            {
+                continue;
+            }
+            let network = match c.network.as_str() {
+                _ if quic => "quic",
+                "" | "tcp" | "raw" if c.transport["header"]["type"] == "http" => "tcp-http",
+                "" | "raw" => "tcp",
+                "websocket" => "ws",
+                "http" => "h2",
+                "xhttp" | "splithttp" if ep.xhttp.as_ref().is_some_and(|hub| hub.h3) => "xhttp-h3",
+                "splithttp" => "xhttp",
+                other => other,
+            };
+            out.push(Running {
+                id: ep.id,
+                port,
+                revision: listener.revision,
+                protocol: c.protocol.clone(),
+                network: network.into(),
+                security: if ep.reality.is_some() {
+                    "reality"
+                } else if ep.tls.is_some() || ep.ech.is_some() || quic {
+                    "tls"
+                } else {
+                    "none"
+                },
+                vision: c.flow == "xtls-rprx-vision",
+            });
+        }
+        out.sort_by_key(|row| row.id);
+        out
     }
     pub fn ids(&self) -> Vec<u32> {
         let mut ids: Vec<_> = self
@@ -355,7 +425,35 @@ impl Runtime {
                 .filter(|n| n.user_set == set)
                 .map(|n| &n.config)
                 .collect::<Vec<_>>();
-            accounts.insert(set, Arc::new(Accounts::build(users, &configs)?));
+            // Exact roster equality includes limits, entitlements and credentials.
+            let cached = configs
+                .first()
+                .and_then(|c| {
+                    self.listeners
+                        .get(&(c.server_port, c.protocol == "hysteria"))
+                })
+                .map(|l| l.policy.borrow().accounts.clone())
+                .filter(|a| {
+                    let n = users.len();
+                    a.by_id.len() == n
+                        && configs.iter().all(|c| match c.protocol.as_str() {
+                            "vmess" => a.vmess.len() == n,
+                            "vless" => a.vless.len() == n,
+                            "anytls" | "hysteria" => a.anytls.len() == n,
+                            "trojan" => a.trojan.len() == n,
+                            _ => true,
+                        })
+                        && users
+                            .iter()
+                            .all(|u| a.by_id.get(&u.id).is_some_and(|old| old.as_ref() == u))
+                });
+            accounts.insert(
+                set,
+                match cached {
+                    Some(a) => a,
+                    None => Arc::new(Accounts::build(users, &configs)?),
+                },
+            );
         }
         let mut endpoints = Vec::new();
         let mut errors = Vec::new();
@@ -404,7 +502,223 @@ impl Runtime {
         Ok((endpoints, snap.forwards))
     }
     pub async fn apply(&mut self, snap: Snapshot) -> Result<()> {
+        self.commit(snap, None).await
+    }
+
+    pub fn status(&mut self, now: u64, errors: &HashMap<u32, &'static str>) -> serde_json::Value {
+        let rows = self.running();
+        self.changed
+            .retain(|id, _| rows.iter().any(|r| r.id == *id));
+        let mut times = HashMap::new();
+        for row in rows {
+            let id = row.id;
+            let state = self.changed.entry(id).or_insert_with(|| (row.clone(), now));
+            if state.0 != row {
+                *state = (row, now)
+            }
+            times.insert(id, state.1);
+        }
+        let mut certs = HashMap::new();
+        let mut active = HashMap::new();
+        let mut renewing = HashMap::new();
+        for listener in self.listeners.values() {
+            let ep = listener.policy.borrow();
+            if ep.config.relay_groups.is_some() {
+                continue;
+            }
+            if let Some(exp) = ep.expires {
+                certs.insert(ep.id, exp);
+            }
+            if let Some(c) = &ep.config.cert_config
+                && c.cert_mode != "content"
+                && let Some(status) = self.certificates.renewal(&c.domain)
+            {
+                renewing.insert(ep.id, status);
+            }
+            if !active.contains_key(&ep.id) {
+                active.insert(ep.id, self.ledger.activity(ep.id).0);
+            }
+        }
+        serde_json::json!({"errors":errors,"applied":times,"expiry":certs,"sessions":active,"renewal":renewing})
+    }
+
+    // Nodes that share an old or desired port must commit together (including swaps).
+    pub async fn reconcile(
+        &mut self,
+        mut snap: Snapshot,
+        mut errors: HashMap<u32, &'static str>,
+    ) -> Result<HashMap<u32, &'static str>> {
+        let mut ids = HashSet::new();
+        ensure!(
+            snap.machine_id > 0
+                && snap
+                    .nodes
+                    .iter()
+                    .all(|n| n.id > 0 && !errors.contains_key(&n.id) && ids.insert(n.id)),
+            "invalid inventory"
+        );
+        // Common path: one index for a shared roster across all protocols. The
+        // commit binds before publication, so a failure can be retried by group.
+        if errors.is_empty()
+            && snap.nodes.len() > snap.users.len()
+            && self.apply(snap.clone()).await.is_ok()
+        {
+            self.failures.clear();
+            return Ok(errors);
+        }
+        let mut ports: HashMap<u16, Vec<u32>> = HashMap::new();
+        let mut graph: HashMap<u32, Vec<u16>> = HashMap::new();
+        for node in &snap.nodes {
+            let list = graph.entry(node.id).or_default();
+            list.push(node.config.server_port);
+            list.extend(node.relay_listeners.iter().map(|r| r.port));
+        }
+        // A duplicate target cannot displace an unrelated node already using it.
+        let mut claims = HashMap::<u16, Vec<u32>>::new();
+        for (&id, list) in &graph {
+            for &port in list {
+                claims.entry(port).or_default().push(id);
+            }
+        }
+        for (port, group) in claims.iter().filter(|(_, g)| g.len() > 1) {
+            let owner = self
+                .listeners
+                .iter()
+                .find(|((p, _), _)| p == port)
+                .map(|(_, l)| l.policy.borrow().id);
+            for &id in group {
+                if Some(id) != owner {
+                    errors.insert(id, "port_busy");
+                }
+            }
+        }
+        snap.nodes.retain(|n| !errors.contains_key(&n.id));
+        graph.retain(|id, _| !errors.contains_key(id));
+        let occupied: HashSet<_> = graph.values().flatten().copied().collect();
+        let mut forward_ids = HashSet::new();
+        ensure!(
+            snap.forwards.iter().all(|f| f.id > 0
+                && !ids.contains(&f.id)
+                && !errors.contains_key(&f.id)
+                && forward_ids.insert(f.id)),
+            "invalid forward identity"
+        );
+        self.forwards.retain_ids(&forward_ids);
+        let mut rules = Snapshot {
+            machine_id: snap.machine_id,
+            forwards: std::mem::take(&mut snap.forwards),
+            nodes: vec![],
+            users: HashMap::new(),
+        };
+        let forward_ok = rules.validate(snap.machine_id).is_ok()
+            && !rules.forwards.iter().any(|f| occupied.contains(&f.listen));
+        self.listeners.retain(|&(port, _), l| {
+            let id = l.policy.borrow().id;
+            if let Some(connected) = graph.get_mut(&id) {
+                connected.push(port);
+                true
+            } else {
+                errors.get(&id).is_some_and(|e| *e != "denied")
+            }
+        });
+        for (&id, list) in &graph {
+            for &port in list {
+                ports.entry(port).or_default().push(id);
+            }
+        }
+        let mut nodes: HashMap<_, _> = snap.nodes.into_iter().map(|n| (n.id, n)).collect();
+        let mut uses = HashMap::<u32, usize>::new();
+        for n in nodes.values() {
+            *uses.entry(n.user_set).or_default() += 1;
+        }
+        while let Some(&id) = nodes.keys().next() {
+            let mut todo = vec![id];
+            let mut group = HashSet::new();
+            let mut part = Snapshot {
+                machine_id: snap.machine_id,
+                nodes: vec![],
+                users: HashMap::new(),
+                forwards: vec![],
+            };
+            while let Some(k) = todo.pop() {
+                if !group.insert(k) {
+                    continue;
+                }
+                let n = nodes.remove(&k).unwrap();
+                for port in &graph[&k] {
+                    if let Some(shared) = ports.remove(port) {
+                        todo.extend(shared)
+                    }
+                }
+                let set = n.user_set;
+                let left = uses.get_mut(&set).unwrap();
+                *left -= 1;
+                if !part.users.contains_key(&set) && snap.users.contains_key(&set) {
+                    let users = if *left == 0 {
+                        snap.users.remove(&set).unwrap()
+                    } else {
+                        snap.users[&set].clone()
+                    };
+                    part.users.insert(set, users);
+                }
+                part.nodes.push(n);
+            }
+            if let Err(e) = self.commit(part, Some(&group)).await {
+                let reason = if e
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|x| x.kind() == std::io::ErrorKind::AddrInUse)
+                {
+                    "port_busy"
+                } else if e.downcast_ref::<crate::acme::Pending>().is_some() {
+                    "certificate"
+                } else {
+                    "apply"
+                };
+                for k in group {
+                    errors.insert(k, reason);
+                }
+            }
+        }
+        if !forward_ok
+            || self
+                .forwards
+                .apply(self.bind, rules.forwards)
+                .await
+                .is_err()
+        {
+            for &id in &forward_ids {
+                errors.insert(id, "apply");
+            }
+        }
+        self.failures.retain(|id, _| errors.contains_key(id));
+        for &id in errors.keys() {
+            self.failures
+                .entry(id)
+                .or_insert_with(tokio::time::Instant::now);
+        }
+        self.listeners.retain(|_, l| {
+            self.failures
+                .get(&l.policy.borrow().id)
+                .is_none_or(|at| at.elapsed().as_secs() < 180)
+        });
+        forward_ids.retain(|id| {
+            self.failures
+                .get(id)
+                .is_none_or(|at| at.elapsed().as_secs() < 180)
+        });
+        self.forwards.retain_ids(&forward_ids);
+        Ok(errors)
+    }
+
+    async fn commit(&mut self, snap: Snapshot, scope: Option<&HashSet<u32>>) -> Result<()> {
+        let mut snap = snap;
+        let revisions: HashMap<_, _> = snap
+            .nodes
+            .iter_mut()
+            .map(|n| (n.id, std::mem::take(&mut n.config.config_revision)))
+            .collect();
         let (endpoints, forwards) = self.prepare(snap)?;
+        self.listeners.retain(|_, l| !l.handle.is_finished());
         enum Bound {
             Tcp(TcpListener),
             Quic(crate::hysteria::Server),
@@ -436,7 +750,13 @@ impl Runtime {
             let ep = Arc::new(ep);
             let h3 = ep.xhttp.as_ref().is_some_and(|h| h.h3);
             for quic in std::iter::once(quic).chain(h3.then_some(true)) {
-                let new = if self.listeners.contains_key(&(port, quic)) {
+                if quic {
+                    crate::hysteria::config(&ep)?;
+                }
+                let new = if let Some(old) = self.listeners.get(&(port, quic)) {
+                    if scope.is_some_and(|set| !set.contains(&old.policy.borrow().id)) {
+                        return Err(std::io::Error::from(std::io::ErrorKind::AddrInUse).into());
+                    }
                     None
                 } else {
                     if quic {
@@ -454,10 +774,16 @@ impl Runtime {
                 );
             }
         }
-        self.forwards.apply(self.bind, forwards).await?;
+        if scope.is_none() {
+            self.forwards.apply(self.bind, forwards).await?;
+        }
         // Bind every new port before retiring any of the active listeners.
-        self.listeners.retain(|port, _| prepared.contains_key(port));
+        self.listeners.retain(|port, l| {
+            prepared.contains_key(port)
+                || scope.is_some_and(|set| !set.contains(&l.policy.borrow().id))
+        });
         for (port, (endpoint, new)) in prepared {
+            let revision = revisions[&endpoint.id];
             if let Some(listener) = new {
                 let (policy, rx) = watch::channel(endpoint);
                 let ledger = self.ledger.clone();
@@ -476,14 +802,23 @@ impl Runtime {
                         }
                     }),
                 };
-                self.listeners.insert(port, Listener { policy, handle });
+                self.listeners.insert(
+                    port,
+                    Listener {
+                        revision,
+                        policy,
+                        handle,
+                    },
+                );
             } else {
-                let listener = &self.listeners[&port];
+                let listener = self.listeners.get_mut(&port).expect("prepared listener");
+                listener.revision = revision;
                 listener.policy.send_if_modified(|old| {
                     if old.id == endpoint.id
                         && old.config == endpoint.config
                         && old.material == endpoint.material
-                        && old.accounts == endpoint.accounts
+                        && (Arc::ptr_eq(&old.accounts, &endpoint.accounts)
+                            || old.accounts == endpoint.accounts)
                     {
                         return false;
                     }
@@ -493,5 +828,54 @@ impl Runtime {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    use serde_json::json;
+    #[tokio::test]
+    async fn expiry_only_removes_the_failing_listener() {
+        let mut rt = Runtime::new("127.0.0.1".parse().unwrap(), vec![]).unwrap();
+        let reserve = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = reserve.local_addr().unwrap().port();
+        let b = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        drop(reserve);
+        let snapshot = |bad: bool| {
+            serde_json::from_value::<Snapshot>(json!({
+            "machine_id":1,"users":{"1":[]},"nodes":[
+                {"id":283,"user_set":1,"config":{"protocol":"vmess","server_port":a}},
+                {"id":454,"user_set":1,"config":{"protocol":if bad {"invalid"} else {"vless"},"server_port":b}}
+            ]
+        })).unwrap()
+        };
+        rt.reconcile(snapshot(false), HashMap::new()).await.unwrap();
+        let cached = rt.listeners[&(a, false)].policy.borrow().accounts.clone();
+        rt.reconcile(snapshot(true), HashMap::new()).await.unwrap();
+        assert_eq!(rt.ids(), vec![283, 454]);
+        rt.failures.insert(
+            454,
+            tokio::time::Instant::now() - std::time::Duration::from_secs(181),
+        );
+        rt.reconcile(snapshot(true), HashMap::new()).await.unwrap();
+        assert_eq!(rt.ids(), vec![283]);
+        assert!(Arc::ptr_eq(
+            &cached,
+            &rt.listeners[&(a, false)].policy.borrow().accounts
+        ));
+        tokio::task::yield_now().await;
+        assert!(
+            rt.reconcile(snapshot(false), HashMap::new())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(rt.ids(), vec![283, 454]);
     }
 }

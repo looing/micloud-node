@@ -58,10 +58,13 @@ WARN node=1 protocol=private window_s=60 denied=234
             directory.mkdir()
             report = directory / "test.json"
             report.write_text("privatecontent")
+            (directory / "secret.hold").write_text("privatecontent")
             (directory / "skip.tmp").write_text("uncommitted")
             os.utime(report, (time.time() - 91, time.time() - 91))
             row, end, previous = obs.sample(int(time.time()) - 60, None)
             self.assertEqual(row["pending"]["files"], 1)
+            self.assertEqual(row["pending"]["held"], 1)
+            self.assertNotIn("secret.hold",json.dumps(row))
             self.assertGreaterEqual(row["pending"]["oldest_s"], 90)
             self.assertEqual(row["events"], dict(retry_timeout=1, config_http_403=1,
                              monitor_cert=1, disk_full=1, applied=1, other=1))

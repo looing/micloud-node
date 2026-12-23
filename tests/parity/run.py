@@ -153,6 +153,17 @@ def await_listener(proc, port):
     deadline = time.monotonic() + 8
     address = f"0100007F:{port:04X}"
     while proc.poll() is None and time.monotonic() < deadline:
+        if os.name == "nt":
+            with socket.socket() as check:
+                check.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                try:
+                    check.bind((IP, port))
+                except OSError as ex:
+                    if ex.winerror in (10048, 10013):
+                        return
+                    raise
+            time.sleep(.05)
+            continue
         for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
             fields = line.split()
             if fields[1] == address and fields[3] == "0A":
@@ -191,6 +202,8 @@ def main(node, peer, modes):
                               MICLOUD_PRIVATE_TARGETS="127.0.0.1/32",
                               MICLOUD_STATE=str(Path.cwd() / ("state-" + mode)),
                               MICLOUD_GATEWAY=f"http://{IP}:{gateway}", PATH=env["PATH"])
+        if os.name == "nt":
+            server_env["SYSTEMROOT"] = env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
         print("==", tag, mode, flush=True)
         proc = subprocess.Popen(args, env=server_env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True)
@@ -246,5 +259,9 @@ if __name__ == "__main__":
         parser.error("unknown protocol test")
     node, peer = args.node.resolve(), args.peer.resolve()
     with tempfile.TemporaryDirectory(prefix="micloud-parity-") as td:
-        os.chdir(td)
-        main(node, peer, args.modes or MODES)
+        original = Path.cwd()
+        try:
+            os.chdir(td)
+            main(node, peer, args.modes or MODES)
+        finally:
+            os.chdir(original)

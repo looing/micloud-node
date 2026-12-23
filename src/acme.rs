@@ -133,11 +133,38 @@ async fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(temp, path).await?;
     Ok(())
 }
-#[derive(Default)]
+#[derive(Debug)]
+pub struct Pending;
+impl std::fmt::Display for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("certificate not ready")
+    }
+}
+impl std::error::Error for Pending {}
+impl Default for Manager {
+    fn default() -> Self {
+        Self {
+            next: Default::default(),
+            jobs: Default::default(),
+            gate: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+        }
+    }
+}
 pub struct Manager {
     next: HashMap<String, Instant>,
+    jobs: HashMap<String, tokio::task::JoinHandle<Result<()>>>,
+    gate: std::sync::Arc<tokio::sync::Semaphore>,
 }
 impl Manager {
+    pub fn renewal(&self, domain: &str) -> Option<&'static str> {
+        if self.jobs.get(domain).is_some_and(|j| !j.is_finished()) {
+            Some("pending")
+        } else if self.next.get(domain).is_some_and(|at| *at > Instant::now()) {
+            Some("retry")
+        } else {
+            None
+        }
+    }
     pub async fn resolve(&mut self, c: &Certificate) -> Result<Pair> {
         let base = PathBuf::from(
             std::env::var_os("MICLOUD_STATE").unwrap_or_else(|| "micloud-state".into()),
@@ -159,33 +186,38 @@ impl Manager {
             && let Ok(fresh) = pair.fresh(&c.domain)
         {
             if fresh {
+                self.next.remove(&c.domain);
+                self.jobs.remove(&c.domain);
                 return Ok(pair);
             }
             fallback = Some(pair);
         }
+        self.jobs.retain(|_, job| !job.is_finished());
         self.next.retain(|_, t| *t > Instant::now());
-        if self.next.contains_key(&c.domain) {
-            return fallback.context("ACME retry pending");
+        if !self.jobs.contains_key(&c.domain) && !self.next.contains_key(&c.domain) {
+            self.next
+                .insert(c.domain.clone(), Instant::now() + Duration::from_secs(600));
+            let request = c.clone();
+            let gate = self.gate.clone();
+            self.jobs.insert(
+                c.domain.clone(),
+                tokio::spawn(async move {
+                    let _slot = gate.acquire().await?;
+                    let result = async {
+                        let pair = issue(&dir, &request).await?;
+                        pair.fresh(&request.domain)?;
+                        write_private(&path, &serde_json::to_vec(&pair)?).await?;
+                        Ok::<_, anyhow::Error>(())
+                    }
+                    .await;
+                    if result.is_err() {
+                        eprintln!("ACME issue or renewal failed, retry scheduled");
+                    }
+                    result
+                }),
+            );
         }
-        self.next
-            .insert(c.domain.clone(), Instant::now() + Duration::from_secs(600));
-        match issue(&dir, c).await {
-            Ok(pair) => {
-                pair.fresh(&c.domain)?;
-                write_private(&path, &serde_json::to_vec(&pair)?).await?;
-                self.next.remove(&c.domain);
-                Ok(pair)
-            }
-            Err(err) => match fallback {
-                Some(pair) => {
-                    eprintln!(
-                        "ACME renewal failed, retaining valid certificate and retrying in 10 minutes"
-                    );
-                    Ok(pair)
-                }
-                None => Err(err),
-            },
-        }
+        fallback.ok_or_else(|| Pending.into())
     }
 }
 
@@ -396,6 +428,29 @@ impl DnsRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn pending_certificate_does_not_block_or_duplicate_orders() {
+        let mut mgr = Manager::default();
+        let block = mgr.gate.clone().acquire_many_owned(2).await.unwrap();
+        let base = std::env::temp_dir().join(format!("micloud-pending-{}", uuid::Uuid::new_v4()));
+        let c = Certificate {
+            domain: "pending.invalid".into(),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let result = timeout(Duration::from_secs(2), mgr.load(&base, &c))
+                .await
+                .unwrap();
+            assert!(result.err().unwrap().is::<Pending>());
+        }
+        assert_eq!(mgr.jobs.len(), 1);
+        for (_, job) in mgr.jobs.drain() {
+            job.abort();
+            let _ = job.await;
+        }
+        drop(block);
+        fs::remove_dir_all(base).await.unwrap();
+    }
     #[tokio::test]
     async fn cached_dns_certificate_survives_restart_without_issuing() -> Result<()> {
         let c = Certificate {

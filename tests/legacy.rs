@@ -77,7 +77,7 @@ fn pair(second: Value) -> Vec<Step> {
         (
             CONFIG,
             200,
-            json!({"protocol":"vless","server_port":443,"tls":2,"flow":"xtls-rprx-vision","network":"tcp"}),
+            json!({"protocol":"vless","config_revision":7,"server_port":443,"tls":2,"flow":"xtls-rprx-vision","network":"tcp"}),
         ),
         (USERS, 200, roster()),
         (
@@ -113,6 +113,7 @@ async fn compatible_rosters_share_only_exactly_matching_permissions() {
     let s = fetch(pair(roster())).await.unwrap();
     assert_eq!(s.nodes.len(), 2);
     assert!(s.forwards.is_empty());
+    assert_eq!(s.nodes[0].config.config_revision, 7);
     assert_eq!(s.nodes[0].config.flow, "xtls-rprx-vision");
     assert_eq!(s.nodes[1].config.protocol, "anytls");
     assert_eq!(s.users.len(), 1);
@@ -222,4 +223,19 @@ async fn preflight_validates_both_protocols_without_claiming_live_ports() {
     steps[1].2["tls_settings"]["public_key"] = json!("mismatch");
     let err = rt.check(fetch(steps).await.unwrap()).unwrap_err();
     assert!(format!("{err:#}").contains("mismatched REALITY keys"));
+}
+
+#[tokio::test]
+async fn config_denied_is_local_but_inventory_denied_is_global() {
+    let (m, task) = gateway(vec![
+        (NODES, 200, json!({"nodes":[{"id":1,"type":"vless"}]})),
+        (CONFIG, 403, json!({})),
+        (NODES, 401, json!({})),
+    ])
+    .await;
+    let (snapshot, errors) = m.refresh().await.unwrap();
+    assert!(snapshot.nodes.is_empty());
+    assert_eq!(errors.get(&1), Some(&"denied"));
+    assert!(m.refresh().await.is_err());
+    task.await.unwrap();
 }

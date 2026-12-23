@@ -240,3 +240,83 @@ async fn relay_uses_landing_account_and_revokes_restricted_sessions() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn switch_protocol_on_bound_port_and_rollback() {
+    timeout(Duration::from_secs(8), async {
+        let port = unused().await;
+        let mut rt = Runtime::new("127.0.0.1".parse().unwrap(), vec![]).unwrap();
+        rt.private_targets.push("127.0.0.1/32".parse().unwrap());
+        let vless_cfg = json!({"protocol":"vless","server_port":port,"config_revision":1});
+        rt.apply(snap(vless_cfg.clone(),true)).await.unwrap();
+        let ws = json!({"protocol":"vmess","network":"ws","networkSettings":{"path":"/socket"},"server_port":port,"config_revision":2});
+        rt.apply(snap(ws,true)).await.unwrap();
+        let active = rt.running();
+        assert_eq!(active.len(),1);
+        assert_eq!(active[0].revision,2);
+        assert_eq!(active[0].protocol,"vmess");
+        assert_eq!(active[0].network,"ws");
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied=peer.local_addr().unwrap().port();
+        assert!(rt.apply(snap(json!({"protocol":"vless","server_port":occupied,"config_revision":3}),true)).await.is_err());
+        assert_eq!(active,rt.running());
+        let io=TcpStream::connect(("127.0.0.1",port)).await.unwrap();
+        let (_, response)=tokio_tungstenite::client_async("ws://example.org/socket",io).await.unwrap();
+        assert_eq!(response.status(),101);
+        rt.apply(snap(vless_cfg,true)).await.unwrap();
+        let mut client=TcpStream::connect(("127.0.0.1",port)).await.unwrap();
+        client.write_all(&vless(occupied,1)).await.unwrap();
+        let (mut remote,_)=peer.accept().await.unwrap();
+        remote.write_all(b"ok").await.unwrap();
+        let mut buf=[0;4];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf,b"\0\0ok");
+        assert_eq!(rt.running()[0].protocol,"vless");
+    }).await.unwrap();
+}
+
+fn two(a: u16, b: u16, rev: u32) -> Snapshot {
+    serde_json::from_value(json!({"machine_id":1,"nodes":[
+        {"id":283,"user_set":1,"config":{"protocol":"vmess","server_port":a,"config_revision":rev}},
+        {"id":454,"user_set":1,"config":{"protocol":"vless","server_port":b,"config_revision":rev}}
+    ],"users":{"1":[{"id":9,"uuid":KEY,"speed_limit":0,"device_limit":0,"blocked_services":0}]}}))
+    .unwrap()
+}
+#[tokio::test]
+async fn isolate_and_swap_live_listeners() -> anyhow::Result<()> {
+    let mut rt = Runtime::new("127.0.0.1".parse()?, vec![])?;
+    let a = unused().await;
+    let b = unused().await;
+    let denied = TcpListener::bind("127.0.0.1:0").await?;
+    let blocked = denied.local_addr()?.port();
+    let run = rt.reconcile(two(a, b, 1), Default::default()).await?;
+    assert!(run.is_empty());
+    rt.status(100, &run);
+    let errors = rt.reconcile(two(a, blocked, 2), Default::default()).await?;
+    assert_eq!(errors.get(&454), Some(&"port_busy"));
+    assert_eq!(
+        rt.status(200, &errors)["applied"],
+        json!({"283":200,"454":100})
+    );
+    let mut broken = two(a, b, 3);
+    broken.nodes[1].config.protocol = "unknown".into();
+    let errors = rt.reconcile(broken, Default::default()).await?;
+    assert_eq!(errors.get(&454), Some(&"apply"));
+    assert_eq!(rt.running()[0].revision, 3);
+    assert_eq!(rt.running()[1].revision, 1);
+    assert!(
+        rt.reconcile(two(b, a, 4), Default::default())
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        rt.running().iter().map(|r| r.port).collect::<Vec<_>>(),
+        vec![b, a]
+    );
+    let mut single = two(b, a, 5);
+    single.nodes.pop();
+    rt.reconcile(single, [(454, "denied")].into()).await?;
+    assert_eq!(rt.ids(), vec![283]);
+    TcpStream::connect(("127.0.0.1", b)).await?;
+    Ok(())
+}

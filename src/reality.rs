@@ -183,7 +183,16 @@ async fn client_hello(
 
 // TLS 1.3 ServerHello with an explicit negotiated version. Used for both the
 // handshake target and the independently negotiated TLS stream inside Vision.
-pub(super) fn server_suite(mut msg: &[u8]) -> Option<u16> {
+pub(super) fn server_suite(msg: &[u8]) -> Option<u16> {
+    server_parameters(msg).map(|p| p.suite)
+}
+
+struct ServerParameters {
+    suite: u16,
+    x25519: bool,
+}
+
+fn server_parameters(mut msg: &[u8]) -> Option<ServerParameters> {
     if msg.len() < 44 || msg[0] != 2 || msg[4..6] != [3, 3] {
         return None;
     }
@@ -198,15 +207,24 @@ pub(super) fn server_suite(mut msg: &[u8]) -> Option<u16> {
     if take(&mut msg, 1).ok()?[0] != 0 {
         return None;
     }
+    let mut tls13 = false;
+    let mut x25519 = false;
     let mut extensions = field(&mut msg).ok()?;
     while !extensions.is_empty() {
         let id = number(&mut extensions).ok()?;
         let value = field(&mut extensions).ok()?;
         if id == 43 && value == [3, 4] {
-            return Some(cipher);
+            tls13 = true;
+        }
+        // A HelloRetryRequest has only the group ID, no public key.
+        if id == 51 && value.len() == 36 && value.starts_with(&[0, 29, 0, 32]) {
+            x25519 = true;
         }
     }
-    None
+    tls13.then_some(ServerParameters {
+        suite: cipher,
+        x25519,
+    })
 }
 
 fn valid_name(wire: &[u8], name: &str) -> bool {
@@ -231,7 +249,7 @@ fn valid_name(wire: &[u8], name: &str) -> bool {
     false
 }
 
-async fn target_hello(target: &mut TcpStream) -> Result<(Vec<u8>, Option<u16>)> {
+async fn target_hello(target: &mut TcpStream) -> Result<(Vec<u8>, Option<ServerParameters>)> {
     let mut bytes = Vec::new();
     let mut msg = Vec::new();
     for _ in 0..16 {
@@ -249,7 +267,7 @@ async fn target_hello(target: &mut TcpStream) -> Result<(Vec<u8>, Option<u16>)> 
         if msg.len() >= 4
             && msg.len() >= 4 + u32::from_be_bytes([0, msg[1], msg[2], msg[3]]) as usize
         {
-            return Ok((bytes, server_suite(&msg)));
+            return Ok((bytes, server_parameters(&msg)));
         }
     }
     Ok((bytes, None))
@@ -362,7 +380,8 @@ impl Reality {
         if !valid_name(&wire, &self.server) {
             return Ok(Handshake::Forward(socket, target));
         }
-        let (response, suite) = target_hello(&mut target).await?;
+        let (response, params) = target_hello(&mut target).await?;
+        let suite = params.as_ref().map(|p| p.suite);
         #[allow(deprecated)]
         let mut provider = rustls::crypto::ring::default_provider();
         provider
@@ -371,6 +390,12 @@ impl Reality {
         if provider.cipher_suites.is_empty() {
             socket.write_all(&response).await?;
             return Ok(Handshake::Forward(socket, target));
+        }
+        // Match the target's negotiated X25519 share. rustls ranks P-384
+        // above X25519 even when P-384 has no share in this ClientHello.
+        // Reordering groups alone does not avoid the extra HelloRetryRequest.
+        if params.is_some_and(|p| p.x25519) {
+            provider.kx_groups = vec![rustls::crypto::ring::kx_group::X25519];
         }
         drop(target);
         let mut records = Records::new(socket);
@@ -559,6 +584,48 @@ pub(crate) async fn vision_tls(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn target_group_requires_a_full_tls13_share() {
+        for (group, n, expected) in [
+            (29u16, 32usize, true),
+            (29, 0, false),
+            (29, 31, false),
+            (23, 32, false),
+        ] {
+            let mut msg = vec![2, 0, 0, 0, 3, 3];
+            msg.resize(38, 0);
+            let size = if n == 0 { 2 } else { 4 + n };
+            msg.extend_from_slice(&[
+                0,
+                0x13,
+                1,
+                0,
+                0,
+                (10 + size) as u8,
+                0,
+                43,
+                0,
+                2,
+                3,
+                4,
+                0,
+                51,
+                0,
+                size as u8,
+            ]);
+            msg.extend_from_slice(&group.to_be_bytes());
+            if n != 0 {
+                msg.extend_from_slice(&[0, n as u8]);
+                msg.resize(msg.len() + n, 1);
+            }
+            msg[3] = (msg.len() - 4) as u8;
+            assert_eq!(server_suite(&msg), Some(0x1301));
+            assert_eq!(server_parameters(&msg).unwrap().x25519, expected);
+            msg.pop();
+            assert!(server_parameters(&msg).is_none());
+        }
+    }
+
     #[test]
     fn short_hellos_are_rejected() {
         for len in 0..150 {

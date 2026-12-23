@@ -1295,7 +1295,7 @@ checksum = "f5ec149b2a399815799911ba0225581320fe78b866870319dfeca857904f2533"
 
 [[package]]
 name = "micloud-node"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "aes",
  "aes-gcm",
