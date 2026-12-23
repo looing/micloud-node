@@ -8,9 +8,14 @@ out=${2:-micloud-node-rs-linux-$(uname -m).tar.gz}
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 install -m 0755 "$binary" "$stage/micloud-node"
-install -m 0755 deploy/install-machine.sh "$stage/"
+install -m 0755 deploy/install-machine.sh deploy/install-rust-node.sh deploy/upgrade-rust-node.sh "$stage/"
 install -m 0644 deploy/micloud-node-rs.service "$stage/"
+install -m 0644 deploy/micloud-observe.py "$stage/"
+install -m 0644 deploy/network.example.json MACHINE-RUST.md "$stage/"
+# Include the MPL-2.0 modules, local adjustments and license in binary distributions.
+tar -czf "$stage/rust-xhttp-source.tar.gz" crates/rust-xhttp/{Cargo.toml,LICENSE,src}
 uname -m > "$stage/architecture"
-(cd "$stage" && sha256sum micloud-node micloud-node-rs.service install-machine.sh architecture > SHA256SUMS)
-tar -czf "$out" -C "$stage" micloud-node micloud-node-rs.service install-machine.sh architecture SHA256SUMS
+files=(micloud-node micloud-node-rs.service install-machine.sh install-rust-node.sh upgrade-rust-node.sh architecture micloud-observe.py rust-xhttp-source.tar.gz network.example.json MACHINE-RUST.md)
+(cd "$stage" && sha256sum "${files[@]}" > SHA256SUMS)
+tar -czf "$out" -C "$stage" "${files[@]}" SHA256SUMS
 sha256sum "$out"

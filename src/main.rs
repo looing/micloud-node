@@ -70,6 +70,17 @@ async fn main() -> Result<()> {
         runtime.private_targets.iter().all(|n| n.prefix_len() > 0),
         "cannot allow all private destinations"
     );
+    if let Some(source) = env::var_os("MICLOUD_NETWORK_CONFIG") {
+        runtime
+            .configure_network(
+                source
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("invalid MICLOUD_NETWORK_CONFIG"))?,
+                !check,
+            )
+            .await?;
+        eprintln!("network config valid");
+    }
     if check {
         let snapshot = machine.snapshot().await?;
         anyhow::ensure!(
@@ -79,8 +90,8 @@ async fn main() -> Result<()> {
         for node in &snapshot.nodes {
             let c = &node.config;
             let transport = match (c.protocol.as_str(), c.tls) {
-                ("vless", 2) => "REALITY",
-                ("anytls", _) | (_, 1) => "TLS",
+                (_, 2) => "REALITY",
+                ("anytls" | "trojan" | "hysteria", _) | (_, 1) => "TLS",
                 _ => "default",
             };
             let vision = if c.flow == "xtls-rprx-vision" {
@@ -88,8 +99,33 @@ async fn main() -> Result<()> {
             } else {
                 ""
             };
+            let ech = if c.tls_settings["ech"]["enabled"] == true {
+                " ECH"
+            } else {
+                ""
+            };
+            let encryption = if matches!(c.decryption.as_str(), "" | "none") {
+                ""
+            } else {
+                " VLESS Encryption"
+            };
+            let network = match c.network.as_str() {
+                "xhttp" | "splithttp" if c.xhttp_h3()? => " XHTTP HTTP/3",
+                "xhttp" | "splithttp" => " XHTTP",
+                "grpc" => " gRPC",
+                "h2" | "http" => " HTTP/2",
+                "ws" | "websocket" => " WebSocket",
+                _ if c.transport["header"]["type"] == "http" => " TCP+HTTP",
+                _ if c.obfs == "salamander" => " Salamander",
+                _ => "",
+            };
+            let cert = match c.cert_config.as_ref().map(|v| v.cert_mode.as_str()) {
+                Some("dns") => " DNS-01",
+                Some("http") => " HTTP-01",
+                _ => "",
+            };
             eprintln!(
-                "checking node {} {} {transport}{vision} port {} users {}",
+                "checking node {} {} {transport}{vision}{network}{encryption}{ech}{cert} port {} users {}",
                 node.id,
                 c.protocol,
                 c.server_port,

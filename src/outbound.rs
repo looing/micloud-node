@@ -6,7 +6,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpSocket, TcpStream, UdpSocket, lookup_host},
+    net::{TcpSocket, TcpStream, UdpSocket},
 };
 
 fn bind(_socket: &impl std_socket::Socket, interface: Option<&str>) -> Result<()> {
@@ -28,7 +28,7 @@ mod std_socket {
 
 // User requests are untrusted, including DNS answers. A configured SOCKS server
 // and a relay's upstream are administrator-selected infrastructure, not targets.
-fn permitted(ip: IpAddr, exceptions: &[ipnet::IpNet]) -> bool {
+pub(crate) fn permitted(ip: IpAddr, exceptions: &[ipnet::IpNet]) -> bool {
     let ip = ip.to_canonical();
     let private = match ip {
         IpAddr::V4(v) => {
@@ -60,25 +60,46 @@ fn permitted(ip: IpAddr, exceptions: &[ipnet::IpNet]) -> bool {
 }
 
 async fn dial(
+    dns: &crate::network::Policy,
     host: &str,
     port: u16,
     iface: Option<&str>,
     filter: Option<&[ipnet::IpNet]>,
 ) -> Result<TcpStream> {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+    let addresses = dns.lookup(host, port).await?;
+    let mut addresses = addresses
+        .into_iter()
+        .filter(|a| filter.is_none_or(|allow| permitted(a.ip(), allow)))
+        .take(32)
+        .peekable();
+    let mut attempts = FuturesUnordered::new();
+    let mut next = tokio::time::Instant::now();
     let mut last = None;
-    for addr in lookup_host((host, port)).await? {
-        if filter.is_some_and(|allow| !permitted(addr.ip(), allow)) {
-            continue;
+    while !attempts.is_empty() || addresses.peek().is_some() {
+        if attempts.is_empty()
+            || (addresses.peek().is_some() && tokio::time::Instant::now() >= next)
+        {
+            let addr = addresses.next().unwrap();
+            attempts.push(async move {
+                let s = if addr.is_ipv4() {
+                    TcpSocket::new_v4()?
+                } else {
+                    TcpSocket::new_v6()?
+                };
+                bind(&s, iface)?;
+                let stream = s.connect(addr).await?;
+                stream.set_nodelay(true)?;
+                Ok::<_, anyhow::Error>(stream)
+            });
+            next = tokio::time::Instant::now() + Duration::from_millis(250);
         }
-        let socket = if addr.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-        bind(&socket, iface)?;
-        match socket.connect(addr).await {
-            Ok(s) => return Ok(s),
-            Err(err) => last = Some(err),
+        tokio::select! {
+            Some(result)=attempts.next()=>match result{
+                Ok(socket)=>return Ok(socket),
+                Err(err)=>{last=Some(err);next=tokio::time::Instant::now();}
+            },
+            _=tokio::time::sleep_until(next),if addresses.peek().is_some()=>{}
         }
     }
     bail!("connection failed: {:?}", last)
@@ -90,15 +111,32 @@ pub async fn tcp(
     port: u16,
     allow: &[ipnet::IpNet],
 ) -> Result<TcpStream> {
+    connect(
+        &crate::network::Policy::default(),
+        action,
+        host,
+        port,
+        allow,
+    )
+    .await
+}
+
+pub(crate) async fn connect(
+    dns: &crate::network::Policy,
+    action: &Action,
+    host: &str,
+    port: u16,
+    allow: &[ipnet::IpNet],
+) -> Result<TcpStream> {
     ensure!(port != 0, "invalid destination port");
     tokio::time::timeout(Duration::from_secs(12), async {
         match action {
-            Action::Allow => dial(host, port, None, Some(allow)).await,
+            Action::Allow => dial(dns, host, port, None, Some(allow)).await,
             Action::Reject => bail!("access denied"),
             Action::Route {
                 protocol: Protocol::Direct,
                 settings: s,
-            } => dial(host, port, s.bind_interface.as_deref(), Some(allow)).await,
+            } => dial(dns, host, port, s.bind_interface.as_deref(), Some(allow)).await,
             Action::Route {
                 protocol: Protocol::Socks,
                 settings: s,
@@ -119,7 +157,14 @@ pub async fn tcp(
 }
 
 async fn socks(s: &Settings, host: &str, port: u16) -> Result<TcpStream> {
-    let mut stream = dial(&s.server, s.server_port, s.bind_interface.as_deref(), None).await?;
+    let mut stream = dial(
+        &crate::network::Policy::default(),
+        &s.server,
+        s.server_port,
+        s.bind_interface.as_deref(),
+        None,
+    )
+    .await?;
     let method = if s.username.is_empty() { 0 } else { 2 };
     stream.write_all(&[5, 1, method]).await?;
     let mut hello = [0; 2];

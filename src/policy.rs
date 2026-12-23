@@ -221,10 +221,40 @@ pub(crate) fn blocked(mask: u8, host: &str) -> bool {
 }
 
 pub fn decide<'a>(rules: &'a [Rule], user: &User, host: &str, network: Network) -> &'a Action {
+    matched(rules, user, host, network).unwrap_or(&Action::Allow)
+}
+
+/// Preserve explicit denials for either identity. A discovered domain never
+/// changes the actual destination or removes an existing route on a miss.
+pub(crate) fn route<'a>(
+    rules: &'a [Rule],
+    user: &User,
+    host: &str,
+    name: Option<&str>,
+    network: Network,
+) -> &'a Action {
+    let original = decide(rules, user, host, network);
+    if matches!(original, Action::Reject) {
+        return original;
+    }
+    let Some(alias) = name.and_then(|s| matched(rules, user, s, network)) else {
+        return original;
+    };
+    if matches!(alias, Action::Allow) {
+        return original;
+    }
+    if matches!(alias, Action::Reject) || matches!(original, Action::Allow) {
+        alias
+    } else {
+        original
+    }
+}
+
+fn matched<'a>(rules: &'a [Rule], user: &User, host: &str, network: Network) -> Option<&'a Action> {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let ip = host.parse::<IpAddr>().ok();
     if blocked(user.blocked_services, &host) {
-        return &Action::Reject;
+        return Some(&Action::Reject);
     }
     for r in rules {
         let t = &r.targets;
@@ -239,10 +269,10 @@ pub fn decide<'a>(rules: &'a [Rule], user: &User, host: &str, network: Network) 
             || t.rule_set.iter().any(|c| c.matches(&host))
             || ip.is_some_and(|a| t.ip_cidr.iter().any(|n| n.contains(&a)))
         {
-            return &r.action;
+            return Some(&r.action);
         }
     }
-    &Action::Allow
+    None
 }
 
 #[cfg(test)]

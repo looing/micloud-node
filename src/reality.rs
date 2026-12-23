@@ -1,5 +1,5 @@
 //! Server-side VLESS REALITY authentication and Vision record framing.
-use crate::{accounting::Session, inbound::transfer};
+
 use aes_gcm::{
     Aes256Gcm, KeyInit,
     aead::{Aead, Payload},
@@ -48,7 +48,8 @@ impl rustls::sign::SigningKey for RealityKey {
 pub(crate) struct Reality {
     private: StaticSecret,
     server: String,
-    short: [u8; 8],
+    short: Vec<[u8; 8]>,
+    target: (String, u16),
 }
 
 fn take<'a>(s: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
@@ -91,6 +92,169 @@ fn public_share(hello: &[u8]) -> Result<[u8; 32]> {
     hybrid.context("missing client key share")
 }
 
+pub(crate) enum Handshake {
+    Accepted(BoxTransport),
+    Forward(TcpStream, TcpStream),
+}
+
+fn target(s: &serde_json::Value, name: &str) -> Result<(String, u16)> {
+    let dest = match &s["dest"] {
+        serde_json::Value::Null => name,
+        serde_json::Value::String(d) if d.is_empty() => name,
+        v => v.as_str().context("invalid REALITY destination")?,
+    };
+    let port = match &s["server_port"] {
+        serde_json::Value::Null => 443,
+        v if v.as_u64() == Some(0) => 443,
+        serde_json::Value::String(p) => match p.parse::<u16>()? {
+            0 => 443,
+            n => n,
+        },
+        v => u16::try_from(v.as_u64().context("invalid handshake port")?)?,
+    };
+    let (host, port) = if dest.parse::<std::net::IpAddr>().is_ok() {
+        (dest, port)
+    } else if let Some((h, p)) = dest.rsplit_once(':') {
+        (
+            h.trim_start_matches('[').trim_end_matches(']'),
+            p.parse::<u16>()?,
+        )
+    } else {
+        (dest, port)
+    };
+    ensure!(
+        port != 0 && rustls::pki_types::ServerName::try_from(host).is_ok(),
+        "invalid REALITY target"
+    );
+    Ok((host.to_string(), port))
+}
+
+fn short_id(id: &str) -> Result<[u8; 8]> {
+    ensure!(
+        id.len().is_multiple_of(2) && id.len() <= 16 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid REALITY short id"
+    );
+    let mut key = [0; 8];
+    for (byte, pair) in key.iter_mut().zip(id.as_bytes().as_chunks::<2>().0) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
+    }
+    Ok(key)
+}
+
+// Read only through the end of the ClientHello. Preserve the original TLS
+// records for the acceptor; the configured target receives each byte once.
+async fn client_hello(
+    socket: &mut TcpStream,
+    target: &mut TcpStream,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut wire = Vec::new();
+    let mut message = Vec::new();
+    for _ in 0..64 {
+        let pos = wire.len();
+        let mut h = [0; 5];
+        if socket.peek(&mut h[..1]).await? == 0 || h[0] != 22 {
+            anyhow::bail!("not a TLS handshake")
+        }
+        socket.read_exact(&mut h).await?;
+        let n = u16::from_be_bytes([h[3], h[4]]) as usize;
+        if h[1] != 3 || !(1..=16384).contains(&n) || message.len() + n > 65536 {
+            target.write_all(&h).await?;
+            anyhow::bail!("invalid handshake record")
+        }
+        wire.extend_from_slice(&h);
+        wire.resize(pos + 5 + n, 0);
+        let record = &mut wire[pos + 5..];
+        socket.read_exact(record).await?;
+        target.write_all(&wire[pos..]).await?;
+        message.extend_from_slice(&wire[pos + 5..]);
+        if message.len() >= 4 {
+            let len = u32::from_be_bytes([0, message[1], message[2], message[3]]) as usize + 4;
+            ensure!(
+                message[0] == 1 && len <= 65536 && message.len() <= len,
+                "invalid ClientHello length"
+            );
+            if message.len() == len {
+                return Ok((wire, message));
+            }
+        }
+    }
+    anyhow::bail!("too many TLS records")
+}
+
+// TLS 1.3 ServerHello with an explicit negotiated version. Used for both the
+// handshake target and the independently negotiated TLS stream inside Vision.
+pub(super) fn server_suite(mut msg: &[u8]) -> Option<u16> {
+    if msg.len() < 44 || msg[0] != 2 || msg[4..6] != [3, 3] {
+        return None;
+    }
+    let length = u32::from_be_bytes([0, msg[1], msg[2], msg[3]]) as usize + 4;
+    msg = msg.get(38..length)?;
+    let n = take(&mut msg, 1).ok()?[0] as usize;
+    if n > 32 {
+        return None;
+    }
+    take(&mut msg, n).ok()?;
+    let cipher = number(&mut msg).ok()? as u16;
+    if take(&mut msg, 1).ok()?[0] != 0 {
+        return None;
+    }
+    let mut extensions = field(&mut msg).ok()?;
+    while !extensions.is_empty() {
+        let id = number(&mut extensions).ok()?;
+        let value = field(&mut extensions).ok()?;
+        if id == 43 && value == [3, 4] {
+            return Some(cipher);
+        }
+    }
+    None
+}
+
+fn valid_name(wire: &[u8], name: &str) -> bool {
+    let mut acceptor = rustls::server::Acceptor::default();
+    let mut bytes = wire;
+    while !bytes.is_empty() {
+        match acceptor.read_tls(&mut bytes) {
+            Ok(0) | Err(_) => return false,
+            _ => {}
+        }
+        match acceptor.accept() {
+            Ok(Some(hello)) => {
+                return hello
+                    .client_hello()
+                    .server_name()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(name));
+            }
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+async fn target_hello(target: &mut TcpStream) -> Result<(Vec<u8>, Option<u16>)> {
+    let mut bytes = Vec::new();
+    let mut msg = Vec::new();
+    for _ in 0..16 {
+        let mut h = [0; 5];
+        target.read_exact(&mut h).await?;
+        bytes.extend_from_slice(&h);
+        let n = u16::from_be_bytes([h[3], h[4]]) as usize;
+        if h[0] != 22 || h[1] != 3 || n == 0 || n > 16384 || msg.len() + n > 65536 {
+            break;
+        }
+        let offset = msg.len();
+        msg.resize(offset + n, 0);
+        target.read_exact(&mut msg[offset..]).await?;
+        bytes.extend_from_slice(&msg[offset..]);
+        if msg.len() >= 4
+            && msg.len() >= 4 + u32::from_be_bytes([0, msg[1], msg[2], msg[3]]) as usize
+        {
+            return Ok((bytes, server_suite(&msg)));
+        }
+    }
+    Ok((bytes, None))
+}
+
 impl Reality {
     pub fn new(s: &serde_json::Value) -> Result<Self> {
         let server = s["server_name"]
@@ -113,16 +277,18 @@ impl Reality {
             public == URL_SAFE_NO_PAD.encode(PublicKey::from(&private).as_bytes()),
             "mismatched REALITY keys"
         );
-        let id = s["short_id"].as_str().unwrap_or_default();
-        ensure!(
-            id.len().is_multiple_of(2) && id.len() <= 16 && id.is_ascii(),
-            "invalid short id"
-        );
-        let mut short = [0; 8];
-        for (i, byte) in short.iter_mut().take(id.len() / 2).enumerate() {
-            *byte = u8::from_str_radix(&id[2 * i..2 * i + 2], 16)?;
-        }
+        let short = match &s["short_id"] {
+            serde_json::Value::Null => vec![short_id("")?],
+            serde_json::Value::String(id) => vec![short_id(id)?],
+            serde_json::Value::Array(ids) if !ids.is_empty() => ids
+                .iter()
+                .map(|id| short_id(id.as_str().context("invalid short id")?))
+                .collect::<Result<Vec<_>>>()?,
+            _ => anyhow::bail!("invalid short id list"),
+        };
+        let target = target(s, &server)?;
         Ok(Self {
+            target,
             private,
             server,
             short,
@@ -156,16 +322,60 @@ impl Reality {
         let timestamp = u32::from_be_bytes(plain[4..8].try_into()?) as u64;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         ensure!(
-            now.abs_diff(timestamp) <= 120 && plain[8..] == self.short,
+            now.abs_diff(timestamp) <= 120 && self.short.iter().any(|s| plain[8..] == *s),
             "expired or invalid session"
         );
         Ok(auth)
     }
 
-    pub async fn accept(&self, socket: TcpStream, direct: Arc<AtomicBool>) -> Result<BoxTransport> {
+    pub async fn accept(
+        &self,
+        mut socket: TcpStream,
+        direct: Arc<Switch>,
+        ep: &crate::runtime::Active,
+    ) -> Result<Handshake> {
+        // Never cause a connection cascade if a configured hostname resolves
+        // back to this listener. In particular, do not dial for idle sockets.
+        ensure!(socket.peek(&mut [0u8; 1]).await? != 0, "empty handshake");
+        let dns = ep.network.current();
+        let (host, port) = &self.target;
+        let mut target = crate::outbound::connect(
+            &dns,
+            &crate::policy::Action::Allow,
+            host,
+            *port,
+            &ep.config.private_targets,
+        )
+        .await
+        .context("REALITY handshake destination")?;
+        ensure!(
+            target.peer_addr()? != socket.local_addr()?,
+            "recursive REALITY target"
+        );
+        target.set_nodelay(true)?;
+        let Ok((wire, mut hello)) = client_hello(&mut socket, &mut target).await else {
+            return Ok(Handshake::Forward(socket, target));
+        };
+        let Ok(auth) = self.authorize(&mut hello) else {
+            return Ok(Handshake::Forward(socket, target));
+        };
+        if !valid_name(&wire, &self.server) {
+            return Ok(Handshake::Forward(socket, target));
+        }
+        let (response, suite) = target_hello(&mut target).await?;
+        #[allow(deprecated)]
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider
+            .cipher_suites
+            .retain(|s| Some(u16::from(s.suite())) == suite);
+        if provider.cipher_suites.is_empty() {
+            socket.write_all(&response).await?;
+            return Ok(Handshake::Forward(socket, target));
+        }
+        drop(target);
         let mut records = Records::new(socket);
-        records.fill().await?;
-        let auth = self.authorize(&mut records.data[5..])?;
+        records.filled = wire.len();
+        records.data = wire;
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
         let mut cert = rcgen::CertificateParams::new(vec![self.server.clone()])?
             .self_signed(&key)?
@@ -180,8 +390,6 @@ impl Reality {
             "unexpected signature format"
         );
         cert[offset..].copy_from_slice(&mac.finalize().into_bytes());
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
         let der = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into();
         let signing = provider.key_provider.load_private_key(der)?;
         let identity =
@@ -201,7 +409,7 @@ impl Reality {
                 .is_some_and(|s| s.eq_ignore_ascii_case(&self.server)),
             "wrong server name"
         );
-        Ok(Box::new(Transport { tls, direct }))
+        Ok(Handshake::Accepted(Box::new(Transport { tls, direct })))
     }
 }
 
@@ -221,9 +429,6 @@ impl Records {
             offset: 0,
             filled: 0,
         }
-    }
-    async fn fill(&mut self) -> io::Result<()> {
-        std::future::poll_fn(|cx| self.poll_fill(cx)).await
     }
     fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
@@ -266,9 +471,15 @@ impl AsyncRead for Records {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Switch {
+    pub read: Arc<AtomicBool>,
+    pub write: AtomicBool,
+}
+
 struct Transport {
     tls: TlsStream<Records>,
-    direct: Arc<AtomicBool>,
+    direct: Arc<Switch>,
 }
 impl AsyncRead for Transport {
     fn poll_read(
@@ -276,7 +487,7 @@ impl AsyncRead for Transport {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.direct.load(Ordering::Acquire) {
+        if self.direct.read.load(Ordering::Acquire) {
             Pin::new(&mut self.tls.get_mut().0.socket).poll_read(cx, buf)
         } else {
             Pin::new(&mut self.tls).poll_read(cx, buf)
@@ -305,75 +516,44 @@ macro_rules! delegate_write {
         }
     };
 }
-delegate_write!(Transport, tls);
+impl AsyncWrite for Transport {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.direct.write.load(Ordering::Acquire) {
+            Pin::new(&mut self.tls.get_mut().0.socket).poll_write(cx, buf)
+        } else {
+            Pin::new(&mut self.tls).poll_write(cx, buf)
+        }
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.direct.write.load(Ordering::Acquire) {
+            Pin::new(&mut self.tls.get_mut().0.socket).poll_flush(cx)
+        } else {
+            Pin::new(&mut self.tls).poll_flush(cx)
+        }
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.direct.write.load(Ordering::Acquire) {
+            Pin::new(&mut self.tls.get_mut().0.socket).poll_shutdown(cx)
+        } else {
+            Pin::new(&mut self.tls).poll_shutdown(cx)
+        }
+    }
+}
 delegate_write!(Records, socket);
 
 pub(crate) async fn vision_tls(
     socket: TcpStream,
     tls: &TlsAcceptor,
-    direct: Arc<AtomicBool>,
+    direct: Arc<Switch>,
 ) -> Result<BoxTransport> {
     Ok(Box::new(Transport {
         tls: tls.accept(Records::new(socket)).await?,
         direct,
     }))
-}
-
-pub(crate) async fn vision(
-    io: BoxTransport,
-    remote: TcpStream,
-    session: &Session,
-    id: &str,
-    direct: Arc<AtomicBool>,
-) -> Result<()> {
-    let key = uuid::Uuid::parse_str(id)?;
-    let (mut reader, mut writer) = tokio::io::split(io);
-    let (mut rd, mut wr) = remote.into_split();
-    let upload = async {
-        let mut auth = [0; 16];
-        reader.read_exact(&mut auth).await?;
-        ensure!(auth == *key.as_bytes(), "invalid Vision header");
-        // Vision carries separate 16-bit payload and padding lengths. A single
-        // frame may span multiple TLS records. Bound the scratch space per stream.
-        let mut checked = crate::inspect::Upload::new(session);
-        let mut chunk = vec![0; 8192];
-        loop {
-            let mode = reader.read_u8().await?;
-            ensure!(mode <= 2, "invalid Vision mode");
-            let mut size = reader.read_u16().await? as usize;
-            let mut padding = reader.read_u16().await? as usize;
-            while size > 0 {
-                let n = size.min(chunk.len());
-                reader.read_exact(&mut chunk[..n]).await?;
-                checked.send(&mut wr, &chunk[..n]).await?;
-                size -= n;
-            }
-            while padding > 0 {
-                let n = padding.min(chunk.len());
-                reader.read_exact(&mut chunk[..n]).await?;
-                padding -= n;
-            }
-            if mode != 0 {
-                direct.store(mode == 2, Ordering::Release);
-                break;
-            }
-        }
-        checked.copy(reader, wr).await
-    };
-    let download = async {
-        let mut frame = vec![0; 8192];
-        let n = rd.read(&mut frame[21..]).await?;
-        frame[..16].copy_from_slice(key.as_bytes());
-        frame[16] = 1; // terminate response padding, keep outer TLS for this direction
-        frame[17..19].copy_from_slice(&(n as u16).to_be_bytes());
-        session.pace(1, n).await;
-        writer.write_all(&frame[..21 + n]).await?;
-        writer.flush().await?;
-        session.record(1, n);
-        transfer(rd, writer, session, 1).await
-    };
-    tokio::try_join!(upload, download)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -388,5 +568,69 @@ mod tests {
             Reality::new(&serde_json::json!({"server_name":"localhost","private_key":"invalid"}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn gateway_targets_and_key_lists() {
+        use serde_json::json;
+        for (settings, expected) in [
+            (json!({}), ("localhost", 443)),
+            (json!({"server_port":0}), ("localhost", 443)),
+            (json!({"server_port":"8443"}), ("localhost", 8443)),
+            (
+                json!({"dest":"example.org:1234","server_port":9876}),
+                ("example.org", 1234),
+            ),
+            (json!({"dest":"[::1]:8443"}), ("::1", 8443)),
+        ] {
+            assert_eq!(
+                target(&settings, "localhost").unwrap(),
+                (expected.0.into(), expected.1)
+            );
+        }
+        for invalid in [
+            json!({"dest":"https://example.org"}),
+            json!({"dest":"a:0"}),
+            json!({"server_port":65536}),
+        ] {
+            assert!(target(&invalid, "localhost").is_err());
+        }
+        for invalid in ["a", "gg", "0f0123456789abcdef", "+f", "🐶"] {
+            assert!(short_id(invalid).is_err())
+        }
+        assert_eq!(short_id("00ef").unwrap(), [0, 239, 0, 0, 0, 0, 0, 0]);
+        let secret = StaticSecret::from([41; 32]);
+        let mut config = json!({"server_name":"localhost","private_key":URL_SAFE_NO_PAD.encode(secret.as_bytes()),
+            "public_key":URL_SAFE_NO_PAD.encode(PublicKey::from(&secret).as_bytes()),"short_id":["0102","ff"]});
+        assert_eq!(Reality::new(&config).unwrap().short.len(), 2);
+        for value in [json!([]), json!(["ab", null]), json!(19)] {
+            config["short_id"] = value;
+            assert!(Reality::new(&config).is_err())
+        }
+    }
+
+    #[tokio::test]
+    async fn reassembles_records_without_consuming_the_next_message() -> Result<()> {
+        use tokio::net::TcpListener;
+        let inbound = TcpListener::bind("127.0.0.1:0").await?;
+        let site = TcpListener::bind("127.0.0.1:0").await?;
+        let mut client = TcpStream::connect(inbound.local_addr()?).await?;
+        let (mut socket, _) = inbound.accept().await?;
+        let mut target = TcpStream::connect(site.local_addr()?).await?;
+        let (mut peer, _) = site.accept().await?;
+        let hello = b"\x01\x00\x00\x04test";
+        let wire = b"\x16\x03\x01\x00\x02\x01\x00\x16\x03\x03\x00\x06\x00\x04test";
+        client.write_all(wire).await?;
+        client.write_all(b"rest").await?;
+        let (raw, body) = client_hello(&mut socket, &mut target).await?;
+        assert_eq!(body, hello);
+        assert_eq!(raw, wire);
+        let mut forwarded = vec![0; wire.len()];
+        peer.read_exact(&mut forwarded).await?;
+        assert_eq!(forwarded, wire);
+        let mut rest = [0; 4];
+        socket.read_exact(&mut rest).await?;
+        assert_eq!(&rest, b"rest");
+        Ok(())
     }
 }

@@ -1,6 +1,5 @@
 use crate::{
     accounting::{Ledger, Session},
-    outbound,
     policy::{self, Action, Network, User},
     proxy_protocol,
     runtime::Endpoint,
@@ -14,7 +13,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpStream, lookup_host},
+    net::TcpStream,
     sync::{RwLock, watch},
     task::JoinSet,
     time::timeout,
@@ -28,26 +27,94 @@ pub async fn serve(
     ledger: Ledger,
 ) -> Result<()> {
     let ep = changes.borrow_and_update().clone();
-    let direct = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (mut stream, user, ip, vmess, mieru) = timeout(HANDSHAKE, async {
+    // Small protocol replies and the tail of a relay buffer should not wait for
+    // another application write while a previous segment is unacknowledged.
+    socket.set_nodelay(true)?;
+    let direct = Arc::<crate::reality::Switch>::default();
+    let (socket, ip) = timeout(HANDSHAKE, async {
         let mut ip = socket.peer_addr()?.ip().to_canonical();
         if ep.expect_proxy || proxy_protocol::trusted(ip, &ep.trust) {
             ip = proxy_protocol::source(&mut socket, ip, &ep.trust).await?;
         }
-        let mut io: BoxTransport = if let Some(reality) = &ep.reality {
-            reality.accept(socket, direct.clone()).await?
-        } else if !ep.config.flow.is_empty() {
+        Ok::<_, anyhow::Error>((socket, ip))
+    })
+    .await??;
+    let io: BoxTransport = if let Some(reality) = &ep.reality {
+        match timeout(HANDSHAKE, reality.accept(socket, direct.clone(), &ep)).await?? {
+            crate::reality::Handshake::Accepted(io) => io,
+            crate::reality::Handshake::Forward(mut client, mut target) => {
+                // No session or account exists for a request to the configured site.
+                let id = ep.id;
+                let settings = ep.config.tls_settings.clone();
+                drop(ep);
+                let copy = tokio::io::copy_bidirectional(&mut client, &mut target);
+                tokio::pin!(copy);
+                loop {
+                    tokio::select! {
+                        result=&mut copy=>{result?;return Ok(())},
+                        changed=changes.changed()=>{
+                            changed?;
+                            let new=changes.borrow_and_update();
+                            ensure!(new.id==id && new.config.tls_settings==settings,"target changed");
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some(ech) = &ep.ech {
+        timeout(HANDSHAKE, ech.accept(socket)).await??
+    } else if !ep.config.flow.is_empty() && ep.encryption.is_none() {
+        timeout(
+            HANDSHAKE,
             crate::reality::vision_tls(
                 socket,
                 ep.tls.as_ref().context("missing TLS")?,
                 direct.clone(),
-            )
-            .await?
-        } else if let Some(tls) = &ep.tls {
-            Box::new(tls.accept(socket).await?)
-        } else {
-            Box::new(socket)
+            ),
+        )
+        .await??
+    } else if let Some(tls) = &ep.tls {
+        Box::new(timeout(HANDSHAKE, tls.accept(socket)).await??)
+    } else {
+        Box::new(socket)
+    };
+    let (io, ip) = timeout(HANDSHAKE, async {
+        let io = match ep.config.network.as_str() {
+            "ws" | "websocket" => crate::transport::websocket(io, &ep.config.transport).await?,
+            "" | "tcp" | "raw" if ep.config.transport["header"]["type"] == "http" => {
+                crate::transport::http(io, &ep.config.transport["header"]).await?
+            }
+            _ => io,
         };
+        Ok::<_, anyhow::Error>((io, ip))
+    })
+    .await??;
+    if let Some(hub) = ep.xhttp.clone() {
+        drop(ep);
+        return hub.serve(io, ip, changes, ledger).await;
+    }
+    serve_inner(io, ip, changes, ledger, ep, direct).await
+}
+
+pub(crate) async fn serve_inner(
+    mut io: BoxTransport,
+    ip: IpAddr,
+    mut changes: watch::Receiver<Arc<Endpoint>>,
+    ledger: Ledger,
+    ep: Arc<Endpoint>,
+    direct: Arc<crate::reality::Switch>,
+) -> Result<()> {
+    // With VLESS Encryption, Vision only switches the inner record layer.
+    // Never share this switch with the outer REALITY/TLS connection.
+    let direct = if ep.encryption.is_some() {
+        Arc::default()
+    } else {
+        direct
+    };
+    let (mut stream, user, ip, vmess, mieru) = timeout(HANDSHAKE, async {
+        if let Some(server) = &ep.encryption {
+            io = crate::encryption::accept(io, server, direct.read.clone()).await?;
+        }
         let mut mieru = None;
         let (user, vmess) = if ep.config.protocol == "vmess" {
             let (user, request) = crate::vmess::authenticate(&mut io, &ep).await?;
@@ -83,6 +150,9 @@ pub async fn serve(
         let vless = ep.config.protocol == "vless";
         let (cmd, host, port) = timeout(HANDSHAKE, async {
             let cmd = stream.read_u8().await?;
+            if vless && cmd == 3 {
+                return Ok((cmd, String::new(), 0));
+            }
             let (host, port) = target(&mut stream, vless).await?;
             if !vless {
                 ensure!(stream.read_u16().await? == 0x0d0a, "missing delimiter")
@@ -90,6 +160,29 @@ pub async fn serve(
             Ok::<_, anyhow::Error>((cmd, host, port))
         })
         .await??;
+        let wrap = |io: BoxTransport| -> Result<BoxTransport> {
+            if ep.config.flow.is_empty() {
+                return Ok(io);
+            }
+            Ok(crate::vision::wrap(
+                io,
+                uuid::Uuid::parse_str(&user.uuid)?,
+                direct,
+                !ep.config.decryption.is_empty() && ep.config.decryption != "none",
+            ))
+        };
+        if vless && cmd == 3 {
+            stream.write_all(&[0, 0]).await?;
+            stream.flush().await?;
+            return crate::mux::serve(
+                wrap(stream)?,
+                crate::mux::Format::Mux,
+                ep.clone(),
+                user.clone(),
+                session,
+            )
+            .await;
+        }
         let network = match (vless, cmd) {
             (_, 1) => Network::Tcp,
             (true, 2) | (false, 3) => Network::Udp,
@@ -97,8 +190,6 @@ pub async fn serve(
         };
         if network == Network::Udp {
             ensure!(ep.config.flow.is_empty(), "Vision requires TCP");
-        }
-        if network == Network::Udp {
             if vless {
                 ensure!(
                     !matches!(
@@ -108,18 +199,16 @@ pub async fn serve(
                     "denied"
                 );
                 stream.write_all(&[0, 0]).await?;
+                stream.flush().await?;
             }
             return datagrams(stream, &ep, &user, &session, vless, host, port).await;
         }
-        let action = policy::decide(&ep.config.group_routes, &user, &host, network);
-        let remote = outbound::tcp(action, &host, port, &ep.config.private_targets).await?;
+        let remote = crate::inspect::Remote::new(&ep, &user, &host, port).await?;
         if vless {
-            stream.write_all(&[0, 0]).await?
+            stream.write_all(&[0, 0]).await?;
+            stream.flush().await?;
         }
-        if !ep.config.flow.is_empty() {
-            return crate::reality::vision(stream, remote, &session, &user.uuid, direct).await;
-        }
-        relay(stream, remote, &session).await
+        relay(wrap(stream)?, remote, &session).await
     };
     tokio::pin!(process);
     loop {
@@ -176,6 +265,14 @@ async fn authenticate(io: &mut BoxTransport, ep: &Endpoint) -> Result<Arc<User>>
 }
 
 pub(crate) async fn target(s: &mut (impl AsyncRead + Unpin), vless: bool) -> Result<(String, u16)> {
+    let result = address(s, vless).await?;
+    ensure!(result.1 != 0, "invalid port");
+    Ok(result)
+}
+pub(crate) async fn socks_destination(s: &mut (impl AsyncRead + Unpin)) -> Result<(String, u16)> {
+    address(s, false).await
+}
+async fn address(s: &mut (impl AsyncRead + Unpin), vless: bool) -> Result<(String, u16)> {
     let port = if vless { s.read_u16().await? } else { 0 };
     let kind = s.read_u8().await?;
     let host = match (vless, kind) {
@@ -197,7 +294,7 @@ pub(crate) async fn target(s: &mut (impl AsyncRead + Unpin), vless: bool) -> Res
         _ => bail!("invalid address type"),
     };
     let port = if vless { port } else { s.read_u16().await? };
-    ensure!(port > 0, "invalid port");
+
     Ok((host, port))
 }
 
@@ -207,9 +304,6 @@ pub(crate) async fn transfer(
     session: &Session,
     direction: usize,
 ) -> Result<()> {
-    if direction == 0 {
-        return crate::inspect::Upload::new(session).copy(from, to).await;
-    }
     let mut buf = vec![0; 8192];
     loop {
         let n = from.read(&mut buf).await?;
@@ -229,14 +323,16 @@ pub(crate) async fn transfer(
     }
 }
 
-async fn relay(
+pub(crate) async fn relay(
     io: impl AsyncRead + AsyncWrite + Unpin,
-    remote: TcpStream,
+    remote: crate::inspect::Remote<'_>,
     session: &Session,
 ) -> Result<()> {
     let (rx, tx) = tokio::io::split(io);
-    let (rd, wr) = remote.into_split();
-    tokio::try_join!(transfer(rx, wr, session, 0), transfer(rd, tx, session, 1))?;
+    let (rd, upload) = remote.split(session);
+    tokio::try_join!(upload.copy(rx), async {
+        transfer(rd.await?, tx, session, 1).await
+    })?;
     Ok(())
 }
 
@@ -256,18 +352,14 @@ async fn anytls_streams(
     user: Arc<User>,
     session: Arc<Session>,
 ) -> Result<()> {
-    let pad = anytls::PaddingFactory::new(if ep.config.padding_scheme.is_empty() {
-        anytls::DEFAULT_SCHEME
-    } else {
-        ep.padding.as_bytes()
-    })
-    .context("invalid padding")?;
+    let pad = anytls::PaddingFactory::new(ep.padding.as_bytes()).context("invalid padding")?;
     let mux = SessionGuard(anytls::Session::new_server(
         ep.id as usize,
         io,
         Arc::new(RwLock::new(pad)),
         256,
-        anytls::DEFAULT_MAX_SESSION_AGE,
+        // Match the original server. Idle and revocation checks run per account.
+        Duration::ZERO,
     ));
     mux.0.run().await?;
     let mut jobs = JoinSet::new();
@@ -277,9 +369,13 @@ async fn anytls_streams(
                 let mut stream=anytls::StreamIo::new(result?);
                 let (ep,user,session)=(ep.clone(),user.clone(),session.clone());
                 jobs.spawn(async move {
-                    let (host,port)=timeout(HANDSHAKE,target(&mut stream,false)).await??;
-                    let action=policy::decide(&ep.config.group_routes,&user,&host,Network::Tcp);
-                    match outbound::tcp(action,&host,port, &ep.config.private_targets).await {
+                    let (host,port)=timeout(HANDSHAKE,socks_destination(&mut stream)).await??;
+                    if matches!(host.as_str(),crate::mux::UOT | crate::mux::LEGACY){
+                        stream.handshake_success().await?;
+                        let mode=timeout(HANDSHAKE,crate::mux::uot_request(&mut stream,&host)).await??;
+                        return crate::mux::serve(stream,mode,ep,user,session).await
+                    }
+                    match crate::inspect::Remote::new(&ep,&user,&host,port).await {
                         Ok(remote)=>{stream.handshake_success().await?;relay(stream,remote,&session).await}
                         Err(err)=>{stream.handshake_failure("unavailable").await?;Err(err)}
                     }
@@ -292,7 +388,7 @@ async fn anytls_streams(
 
 // A VLESS association has one destination. Trojan carries a fresh target on each frame.
 async fn datagrams(
-    mut io: BoxTransport,
+    io: BoxTransport,
     ep: &crate::runtime::Active,
     user: &User,
     session: &Session,
@@ -300,53 +396,61 @@ async fn datagrams(
     host: String,
     port: u16,
 ) -> Result<()> {
-    let mut socket = None;
-    let mut destination = None;
-    let mut buf = vec![0; UDP_HEADROOM + 65535];
-    loop {
-        let (name, port, len) = timeout(Duration::from_secs(90), async {
-            let (name, p) = if vless {
-                (host.clone(), port)
-            } else {
-                target(&mut io, false).await?
-            };
-            let len = io.read_u16().await? as usize;
-            if !vless {
-                ensure!(io.read_u16().await? == 0x0d0a, "invalid UDP frame")
-            }
-            io.read_exact(&mut buf[..len]).await?;
-            Ok::<_, anyhow::Error>((name, p, len))
-        })
-        .await??;
-        let action = policy::decide(&ep.config.group_routes, user, &name, Network::Udp);
-        ensure!(!matches!(action, Action::Reject), "denied");
-        if destination.as_ref() != Some(&(name.clone(), port)) {
-            let addr = lookup_host((name.as_str(), port))
+    let (mut rd, mut wr) = tokio::io::split(io);
+    let (tx, mut rx) = watch::channel::<Option<Arc<tokio::net::UdpSocket>>>(None);
+    let upload = async {
+        let mut flow = crate::inspect::Datagrams::default();
+        let mut buf = vec![0; 65535];
+        loop {
+            let (name, port, len) = timeout(Duration::from_secs(90), async {
+                let (name, p) = if vless {
+                    (host.clone(), port)
+                } else {
+                    target(&mut rd, false).await?
+                };
+                let len = rd.read_u16().await? as usize;
+                if !vless {
+                    ensure!(rd.read_u16().await? == 0x0d0a, "invalid UDP frame")
+                }
+                rd.read_exact(&mut buf[..len]).await?;
+                Ok::<_, anyhow::Error>((name, p, len))
+            })
+            .await??;
+            if let Some(socket) = flow
+                .send(ep, user, session, &name, port, &buf[..len])
                 .await?
-                .next()
-                .context("no address")?;
-            socket = Some(outbound::udp(action, addr, &ep.config.private_targets).await?);
-            destination = Some((name, port));
+            {
+                tx.send_if_modified(|old| {
+                    if old.as_ref().is_some_and(|s| Arc::ptr_eq(s, &socket)) {
+                        return false;
+                    }
+                    *old = Some(socket);
+                    true
+                });
+            }
         }
-        let socket = socket.as_ref().unwrap();
-        session.pace(0, len).await;
-        let n = socket.send(&buf[..len]).await?;
-        session.record(0, n);
-        let n = timeout(
-            Duration::from_secs(15),
-            socket.recv(&mut buf[UDP_HEADROOM..]),
-        )
-        .await??;
-        session.pace(1, n).await;
-        let peer = if vless {
-            None
-        } else {
-            Some(socket.peer_addr()?)
-        };
-        io.write_all(datagram_reply(&mut buf, n, peer)).await?;
-        io.flush().await?;
-        session.record(1, n);
-    }
+    };
+    let download = async {
+        let mut buf = vec![0; UDP_HEADROOM + 65535];
+        rx.changed().await?;
+        loop {
+            let socket = rx.borrow_and_update().clone().unwrap();
+            let n = tokio::select! {
+                changed=rx.changed()=>{changed?;continue}
+                result=socket.recv(&mut buf[UDP_HEADROOM..])=>result?,
+            };
+            let peer = if vless {
+                None
+            } else {
+                Some(socket.peer_addr()?)
+            };
+            session.pace(1, n).await;
+            wr.write_all(datagram_reply(&mut buf, n, peer)).await?;
+            wr.flush().await?;
+            session.record(1, n);
+        }
+    };
+    tokio::select! {r=upload=>r,r=download=>r}
 }
 
 // Reserve space for the longest Trojan address, port, length and delimiter.

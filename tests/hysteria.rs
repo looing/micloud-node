@@ -8,7 +8,7 @@ use tokio::{
     time::timeout,
 };
 
-async fn exchange(forward: bool, permitted: bool) -> Result<()> {
+async fn exchange(forward: bool, permitted: bool, masked: bool) -> Result<()> {
     let key = "a9179d3f-c863-4068-97e3-60efc6c02e7c";
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let ip = "127.0.0.1".parse::<std::net::IpAddr>()?;
@@ -19,7 +19,11 @@ async fn exchange(forward: bool, permitted: bool) -> Result<()> {
     } else {
         json!([])
     };
-    let cfg = json!({"protocol":"hysteria","server_port":port,"version":2,"cert_config":{"cert_mode":"content","cert_content":cert.cert.pem(),"key_content":cert.key_pair.serialize_pem()}});
+    let mut cfg = json!({"protocol":"hysteria","server_port":port,"version":2,"cert_config":{"cert_mode":"content","cert_content":cert.cert.pem(),"key_content":cert.key_pair.serialize_pem()}});
+    if masked {
+        cfg["obfs"] = json!("salamander");
+        cfg["obfs-password"] = json!("test-salt");
+    }
     let snapshot = |relay_only: bool| -> Result<Snapshot> {
         let mut config = cfg.clone();
         config["networkSettings"] = json!({"acceptProxyProtocol": relay_only && !forward});
@@ -44,6 +48,43 @@ async fn exchange(forward: bool, permitted: bool) -> Result<()> {
         ingress
     } else {
         port
+    };
+    let proxy = UdpSocket::bind((ip, 0)).await?;
+    let proxy_port = proxy.local_addr()?.port();
+    let connect = if masked {
+        use blake2::Digest;
+        tokio::spawn(async move {
+            let mut buf = vec![0; 65536];
+            let mut client = None;
+            let mut salt = 0u64;
+            while let Ok((n, addr)) = proxy.recv_from(&mut buf).await {
+                let down = addr.port() == connect;
+                let mut frame = if down {
+                    buf[..n].to_vec()
+                } else {
+                    client = Some(addr);
+                    salt += 1;
+                    [salt.to_be_bytes().as_slice(), &buf[..n]].concat()
+                };
+                if frame.len() <= 8 {
+                    continue;
+                }
+                let digest = blake2::Blake2b::<blake2::digest::consts::U32>::digest(
+                    [b"test-salt".as_slice(), &frame[..8]].concat(),
+                );
+                for (v, k) in frame[8..].iter_mut().zip(digest.iter().cycle()) {
+                    *v ^= k;
+                }
+                if down {
+                    proxy.send_to(&frame[8..], client.unwrap()).await.unwrap();
+                } else {
+                    proxy.send_to(&frame, (ip, connect)).await.unwrap();
+                }
+            }
+        });
+        proxy_port
+    } else {
+        connect
     };
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone())?;
@@ -136,7 +177,15 @@ async fn exchange(forward: bool, permitted: bool) -> Result<()> {
 #[tokio::test]
 async fn direct_and_forwarded_quic() -> Result<()> {
     for (via, allowed) in [(false, true), (true, true), (true, false)] {
-        timeout(Duration::from_secs(12), exchange(via, allowed)).await??;
+        timeout(Duration::from_secs(12), exchange(via, allowed, false)).await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn salamander_direct_and_proxy_v2() -> Result<()> {
+    for via in [false, true] {
+        timeout(Duration::from_secs(12), exchange(via, true, true)).await??;
     }
     Ok(())
 }

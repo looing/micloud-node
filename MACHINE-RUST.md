@@ -2,16 +2,34 @@
 
 一个 Rust 进程按机器 ID 加载多个落地监听和四层转发。没有监听时只上报监控。机器注册一次即可，安装时无需选择角色。运行时不调用 Go、sing-box 或 Xray。
 
+## 已有 Rust Node 一键升级
+
+适用于由机器模式安装脚本安装的 `micloud-node-rs.service`。从同一份 Release 下载与 `uname -m` 对应的 `.run` 和 `SHA256SUMS`。在两者所在目录执行以下命令。核对来源后再使用 root 权限运行。
+
+```bash
+file="micloud-node-rs-upgrade-linux-$(uname -m).run"
+grep -F "  $file" SHA256SUMS | sha256sum -c - && sudo bash "./$file"
+```
+
+如果已经解压新版完整安装包，直接运行 `sudo bash install-rust-node.sh --upgrade` 即可。两种方式都可以在末尾加 `--check` 仅预检。已经使用 root 登录时可省略 sudo。无需重新输入 Gateway、机器 ID、令牌或 API 模式。
+
+- systemd 按原顺序读取 `/etc/micloud-node-rs/machine.env` 和可选的 `local.env`。升级程序只替换 `/usr/local/bin/micloud-node-rs`，保留原服务文件、开机启用状态和数据目录。请先确认新配置与版本兼容。旧 Gateway 预检可能更新节点心跳。
+- 预检失败时不切换。相同程序跳过重启。升级前会显示旧程序的备份路径，位于同一目录。服务原本已停止时保持停止。运行中的服务会重启，短暂中断本机所有节点连接。
+- 程序通过 systemd 本次启动的日志确认配置已生效。如果重启失败、进程反复退出或 180 秒内没有看到 `configuration applied`，升级脚本会尝试恢复备份并重启原服务。需要 systemd-run、journalctl、flock 和可用的 systemd 日志。升级完成后仍需用客户端验证实际业务。
+- 初次迁移 Go Node 或更换机器身份时使用下方安装流程。不要用首次安装命令覆盖现有机器配置。
+
 ## 在现有站点只换一台落地机
 
-0.2.1 支持两种机器接口。默认 `snapshot` 对接新版 Gateway。显式指定 `MICLOUD_MACHINE_API=legacy` 可对接原版 Gateway 的 v2 机器接口，沿用现有机器 ID、机器令牌、订阅和节点端口。两种模式之间不会自动切换。旧站点灰度无需部署新 Panel 或新 Gateway，也无需数据库迁移。旧版按单个节点 ID 和共享 WebAPI 密钥接入的服务器不适用。
+0.3.3 支持两种机器接口。默认 `snapshot` 对接新版 Gateway。显式指定 `MICLOUD_MACHINE_API=legacy` 可对接原版 Gateway 的 v2 机器接口，沿用现有机器 ID、机器令牌、订阅和节点端口。两种模式之间不会自动切换。旧站点灰度无需部署新 Panel 或新 Gateway，也无需数据库迁移。旧版按单个节点 ID 和共享 WebAPI 密钥接入的服务器不适用。
 
 切换单位是**一台机器上的所有直连落地监听**。先挑低流量、无旧隧道任务的一台，核对其所有启用节点。旧 Gateway 按 `type=1`、`node_type=0` 列出落地，列表不区分维护状态。旧版转发、线路独立授权和新版套餐限制不随本次切换启用。已有用户分组、限速、设备限制与支持的分组路由仍生效。请勿在旧面板对这台机器下发 Agent 运维任务或运行原来的一键部署。旧 Gateway 可能把任务交给监控连接，Rust 不执行这些任务。
 
 ### 切换前预检
 
+Linux 包解压后，在目录内运行 `bash install-rust-node.sh legacy --check`。依次输入 Gateway 根域名、数字机器 ID 和机器令牌。默认只预检，两个身份字段都隐藏输入。完成下列核对并停用旧服务后，运行 `bash install-rust-node.sh legacy --install` 会再次预检，输入 `yes` 才执行安装。以下为详细步骤及非交互式脚本用法。
+
 1. 确认 CPU 和运行库与发行包匹配，备份旧服务配置、证书及启动状态，保留原二进制。使用同一台机器的接入令牌，不要使用用户 UUID 或全站密钥。
-2. 核对 VLESS 使用 TCP、REALITY、`xtls-rprx-vision`，SNI、密钥对及 Short ID 与订阅一致。AnyTLS 使用 `cert_mode=content` 下发的 PEM 证书链和未加密私钥。仅有本机证书文件或 ACME 配置时先不要切换。预检会检查密钥与配置，证书有效期、客户端信任链和域名还需真实握手确认。
+2. 核对每个节点的传输、TLS、密钥和订阅一致。使用 REALITY 时检查 SNI、密钥对及 Short ID。使用 ECH 时下发内联 ECH KEYS。证书支持 PEM、Cloudflare DNS-01 或 HTTP-01，详见下方说明。预检只做本地配置检查，无法确认 DNS 令牌的实际权限、签发结果、端口或客户端信任链。
 3. 反代对 `/api/v2/server/` 禁用缓存和请求体日志，保留 GET 的 JSON 请求体。旧接口通过请求体携带凭据，监控通过 WSS Bearer 鉴权。若网关丢弃 GET 请求体，预检会失败。先解决反代问题，切勿把令牌加到 URL。
 4. 在临时目录解压经校验的 Linux 包，保留旧服务运行。把以下示例中的地址、机器 ID 替换成实际值。预检从当前 shell 读取可选参数，不加载 systemd 的 `local.env`。若需要可信中转地址，预检前导出相同的 `MICLOUD_TRUSTED_PROXIES`，部署前将此值写入仅 root 可读的 `/etc/micloud-node-rs/local.env`。旧版 AnyTLS 没有下发强制 PROXY 开关，限制直连还需防火墙。
 
@@ -26,7 +44,7 @@ printf '%s\n' "$token" | bash ./install-machine.sh "${args[@]}" --check
 unset token
 ```
 
-预检只拉取配置和用户，验证各节点的监听参数、证书、凭据和规则。它不绑定端口、不启动监控、不上报流量。**旧 Gateway 读取用户时会更新节点心跳**，面板在线不能证明服务可用。只有输出 `configuration valid`，且列出的协议、监听端口、用户数量均符合预期，才进入切换。部分配置失败、空机器、重复端口、旧自定义路由或不支持的传输都应先排查。预检不验证端口是否空闲。
+预检拉取机器配置和用户，并读取已指定的网络策略，验证各节点的监听参数、证书、凭据和规则。它不绑定端口、不启动监控、不上报流量。**旧 Gateway 读取用户时会更新节点心跳**，面板在线不能证明服务可用。只有输出 `configuration valid`，且列出的协议、监听端口、用户数量均符合预期，才进入切换。部分配置失败、空机器、重复端口、旧自定义路由或不支持的传输都应先排查。预检不验证端口是否空闲。
 
 ### 切换与回退
 
@@ -45,7 +63,7 @@ sudo journalctl -u micloud-node-rs -n 40 --no-pager
 sudo ss -lntp
 ```
 
-核对日志出现 `using Legacy API` 及 `configuration applied`，监听端口和节点 ID 符合预期。用真实订阅分别测试两个协议、用户权限、出口 IP 和流量明细。确认无误后对原本自启的旧服务执行 `sudo systemctl disable "$old"`，避免重启时争抢端口。保留旧程序与配置。更新时仍显式传入 `--machine-api legacy`。
+核对日志出现 `using Legacy API` 及 `configuration applied`，监听端口和节点 ID 符合预期。用真实订阅分别测试两个协议、用户权限、出口 IP 和流量明细。确认无误后对原本自启的旧服务执行 `sudo systemctl disable "$old"`，避免重启时争抢端口。保留旧程序与配置。后续使用 `--upgrade` 自动沿用当前 API 模式。
 
 如需回退，先停止 Rust，确认端口释放并核对待补账文件，再按原状态启动旧服务。示例最后一行仅适用于原本自启的服务。
 
@@ -59,7 +77,7 @@ sudo systemctl enable --now "$old"
 
 ### 灰度观察
 
-可单独复制仓库的 [脱敏采集脚本](deploy/micloud-observe.py) 到服务器。脚本需要 Python 3，仅观察本机 systemd 状态、进程资源、计费文件计数及日志事件类别。每分钟记录一次，参数为小时数，最长 168 小时。它不写入原始日志、令牌、IP、机器 ID、账号或证书。输出仅 root 可读，重启系统后需要重新启动采集。
+发行包包含 [脱敏采集脚本](deploy/micloud-observe.py)。脚本需要 Python 3，仅观察本机 systemd 状态、进程资源、计费文件计数及日志事件类别。每分钟记录一次，参数为小时数，最长 168 小时。它不写入原始日志、令牌、IP、机器 ID、账号或证书。输出仅 root 可读，重启系统后需要重新启动采集。
 
 ```bash
 sudo install -m 0700 micloud-observe.py /usr/local/sbin/micloud-observe.py
@@ -74,8 +92,8 @@ sudo journalctl -u micloud-observe -n 10 --no-pager
 1. 备份数据库、当前节点参数和凭据。在测试环境将 Panel、Gateway、Node 都切到 `codex/machine-rs`。先用 Panel 的 Flyway 执行 V24 至 V26，确认 `user.blocked_services` 和 `ss_node.relay_forward` 存在，再部署 Gateway 和 Panel。旧购买记录默认保留原有访问权限。
 2. 在「服务器管理」建立一台测试机器。「机器接入」填写 Gateway 的 HTTPS 根地址，例如 `https://gateway.example.org`。网关前的反向代理应允许 `/api/v2/server/machine/agent` 的 WebSocket 升级，并转发 Authorization。
 3. 在「节点管理」选择协议、绑定机器、填写用户连接地址和端口。仅当公网端口与机器监听端口不同才勾选单独设置服务端口。每台机器上的所有节点和转发入口使用独立端口。落地服务器地址须可从入口直接到达。TLS 模式提供完整 PEM 证书链、对应未加密私钥和匹配证书的 SNI。中转订阅仍使用落地的 SNI。
-4. 迁移前逐台核对全部启用的节点。旧版 WS、gRPC、ECH、Mux、自定义出站 JSON、请求头取 IP、非内容型证书等设置需要先处理。将出站迁到分组路由，确认提示后再保存。旧线路不会自动改写或接管。请避免同时启用同端口的两套服务。
-5. 先确认测试机器版本显示为 `rust/0.2.1`，再用真实客户端验证直连、入口、套餐、出口 IP 和账单。若失败，停用测试服务，恢复之前保存的节点配置，再启用原服务。旧版节点的安装包与配置保持独立。切回旧版前确认待重传的计费文件已处理。
+4. 迁移前逐台核对全部启用的节点。旧版 Mux、自定义出站 JSON、请求头取 IP、文件路径证书等设置需要先处理。将出站迁到分组路由，确认提示后再保存。旧线路不会自动改写或接管。请避免同时启用同端口的两套服务。
+5. 先确认测试机器版本显示为 `rust/0.3.3`，再用真实客户端验证直连、入口、套餐、出口 IP 和账单。若失败，停用测试服务，恢复之前保存的节点配置，再启用原服务。旧版节点的安装包与配置保持独立。切回旧版前确认待重传的计费文件已处理。
 
 ## 构建及安装
 
@@ -108,18 +126,86 @@ MICLOUD_TRUSTED_PROXIES=192.0.2.10/32,192.0.2.11/32,192.0.2.12/32
 
 示例为文档专用地址。换成入口连接落地时的**实际源 IP**，仅直连时省略可信列表。使用非 systemd 启动时可用 `MICLOUD_STATE` 指定持久化目录，默认是当前工作目录下的 `micloud-state`。
 
-## 一期协议
+## 0.3.3 协议与传输
 
 | 选择 | 支持范围 | 约束 |
 | --- | --- | --- |
-| VMess | TCP 传输，TLS 可选，TCP / UDP 目标 | AEAD，AES-128-GCM 或 ChaCha20-Poly1305，alterId 为 0 |
-| VLESS | TCP 传输，标准模式支持 TCP / UDP 目标 | 可选 TLS 或 REALITY。无 TLS 时流量为明文 |
-| VLESS + REALITY | 填写 SNI，生成密钥对和 Short ID | 鉴权失败即关闭，不提供伪装站回落。仅支持单条 TLS 记录内的 ClientHello |
-| Vision | VLESS 的可选流控 | 需要 TLS 或 REALITY，仅 TCP 目标 |
-| Trojan | TLS，TCP / UDP 目标 | 使用标准 Trojan |
-| AnyTLS | TLS，多路 TCP 流 | 可选填充方案，暂不支持 UDP over TCP 扩展 |
+| VMess | TCP / UDP 目标，可选 TLS | AEAD，AES-128-GCM 或 ChaCha20-Poly1305，alterId 为 0。支持长度认证、全局填充和 XUDP。现有 legacy Gateway 不为 VMess 下发 REALITY 密钥 |
+| VLESS | TCP / UDP 目标，可选 TLS、REALITY、VLESS Encryption | 全部关闭时为明文 |
+| REALITY | 接收完整的 server_name、private_key、public_key 和 short_id | 握手目标取 `dest` 或 `server_name`，端口依次取目标中的端口、`server_port`、443。普通 HTTPS 转给该固定目标。支持分段 ClientHello 和多个 Short ID |
+| Vision | VLESS 的可选流控 | 支持 TCP 与 Mux 内 XUDP，直接 UDP 命令会拒绝。支持原始 TCP + TLS 或 REALITY，也可与 VLESS Encryption 同时启用。组合模式在内层切换，保留外层传输 |
+| Trojan | TLS 或 REALITY，TCP / UDP 目标 | 使用标准 Trojan |
+| AnyTLS | TLS，多路 TCP 流和 UDP over TCP | 支持 `padding_scheme` 或 `paddingScheme` 字符串数组。支持 UoT v1 和 v2 的固定目标及多目标请求 |
 | Mieru | v3 默认 TCP 传输，TCP 和 UDP 目标 | 使用用户名提示，不支持 UDP 底层传输或自定义流量模式 |
-| Hysteria 2 | QUIC / UDP 监听，TCP 与 UDP 目标 | 使用无混淆模式，无端口跳跃 |
+| Hysteria 2 | QUIC / UDP 监听，TCP 与 UDP 目标 | 无混淆或 `obfs=salamander`，密码用 `obfs-password` 且至少 4 字节。无端口跳跃和 QUIC ECH |
+
+REALITY 每次新握手都依赖目标站的 DNS、TCP 和 TLS 1.3。部署前核对目标站和端口，避免循环指向自身。内网目标仍受 `MICLOUD_PRIVATE_TARGETS` 限制。普通 HTTPS 请求直接由目标站处理，不建立用户会话。已认证连接使用 rustls，具体 TLS 扩展、记录长度、时序和 Go 内核可能不同。时间偏差限制为 120 秒，ClientHello 最多 64 KiB、64 条记录。每个 Mux 或 UoT 通道最多保留 64 个活动流。显式配置的 WS Host 会被校验，首包解码后最多 32 KiB。
+
+VMess、VLESS 和 Trojan 共用以下传输。来源地址只取实际连接或受信任中转的 PROXY 头。经过 CDN 时，多个请求可能从不同 IP 到达，分拆传输要保证来源一致。没有可信转发时设备统计可能看到 CDN 的 IP。
+
+- `tcp` 或 `raw` 支持无头以及 `header.type=http` 的请求、响应模板。WebSocket 使用 `ws` 的路径及 Host。支持 `max_early_data` 和 `early_data_header_name`，也读取对应的小驼峰字段。首包可放在路径后或指定请求头中，默认关闭。
+- `h2` 或 `http` 接收 HTTP/2 POST，支持路径及 Host 数组。`grpc` 用 `serviceName` 指定标准 Tun 或 TunMulti 服务，消息不压缩。
+- `xhttp` 或 `splithttp` 支持 HTTP/1.1、HTTP/2 和可选 HTTP/3，模式有 `auto`、`packet-up`、`stream-up`、`stream-one`。使用默认路径会话和序号、POST 正文上传、默认填充位置。可配置 `host`、`path`、`extra.xPaddingBytes`、`scMaxEachPostBytes`、`scMaxBufferedPosts` 和 `noSSEHeader`。非默认元数据位置和自定义填充混淆仍有限制。
+- VLESS Encryption 在服务端读取 Gateway 的 `decryption`，支持 `mlkem768x25519plus` 的 native、xorpub、random 配置及 1 至 8 个密钥，使用默认填充。关闭时可省略或写 `none`。启用时订阅还需匹配的客户端 encryption。Rust 解析和握手模块来自 [rust-xhttp](https://github.com/jacek4yang/rust-xhttp/tree/8de99be3ed1b9446a23763d1b6c36976177eb124)，MPL-2.0 源码和许可证随包附带。
+
+### XHTTP 与 HTTP/3
+
+只在 XHTTP 节点的 `networkSettings` 增加 `"http3": true`，保留现有路径和模式。也接受 `networkSettings.extra.http3`，未明确设置开关时识别 `networkSettings.alpn` 或 `tls_settings.alpn` 中的 `h3`。显式 `false` 优先。预检应显示 `XHTTP HTTP/3`。
+
+- 此模式使用常规 TLS 证书，VLESS / VMess 设置 `tls=1`。QUIC 不支持 REALITY 或 ECH。服务器在相同端口同时监听 TCP 与 UDP。检查安全组、主机防火墙和中转的 UDP 通路。原 TCP 客户端仍可连接。
+- 两种协议共用会话、用户权限和计费。UDP 绑定失败时整批新监听不会替换现有监听。首次启动没有旧监听可用。预检不试占端口。
+- 客户端需支持 XHTTP over HTTP/3 并选择 h3。普通 TCP 反代或仅 TCP 的四层入口不会转发 QUIC。仅在 Node 开启不会修改订阅或客户端。使用机器四层转发时，新 Gateway 对启用 HTTP/3 的目标下发 `dual=true`。入口与落地均需 0.3.1 及以上。
+- 组合 Vision 时设置 `flow=xtls-rprx-vision` 及有效的服务端 `decryption`。客户端应同时配置对应 flow 和 encryption，不能把服务端私钥发给客户端。原有 VLESS REALITY Vision 无需为升级增加密钥。
+
+### 二期网络策略
+
+未设置 `MICLOUD_NETWORK_CONFIG` 时沿用系统 DNS 与原有套餐检查。通过本地绝对路径或 HTTPS 地址启用，兼容两种机器接口。每台机器一份策略。最小示例 `network.example.json` 启用域名识别、优先 IPv4 并使用系统 DNS，无外部配置站依赖。
+
+在解压目录中可先单独预检。命令不会安装、重启或更改服务。
+
+```bash
+MICLOUD_NETWORK_CONFIG="$PWD/network.example.json" bash install-rust-node.sh legacy --check
+```
+
+若确认采用此示例，将文件放到 `/etc/micloud-network.json`，由 root 持有，模式 0644。服务使用 DynamicUser，无法读取权限 0700 的配置目录中的普通文件。请勿在网络策略里保存令牌。保留 `/etc/micloud-node-rs/local.env` 原有内容，新增或修改一行 `MICLOUD_NETWORK_CONFIG=/etc/micloud-network.json`。环境变量变更需重启服务。预检从当前 shell 获取变量。
+
+也可将变量指向管理员控制的 HTTPS JSON。首载失败会阻止启动，运行时每 5 分钟重读，内容未变时沿用缓存，失败保留上次有效策略。成功更新供新连接使用。策略上限 512 KiB，HTTPS 超时 10 秒，不跟随跳转，远程配置禁止私网 DNS 地址。站点引导解析使用系统 DNS。
+
+下例展示不同上游和规则的写法。地址和证书域名均为文档占位值，部署前按实际服务替换。只保留正在使用的上游和规则。
+
+```json
+{
+  "sniff": true,
+  "strategy": "ipv4_first",
+  "cache_size": 1024,
+  "ttl_cap_secs": 600,
+  "default": "primary",
+  "resolvers": {
+    "primary": {"protocol":"doh","address":"192.0.2.1:443","server_name":"dns.example","path":"/dns-query"},
+    "second": {"protocol":"dot","address":"192.0.2.2:853","server_name":"dot.example"},
+    "regional": {"protocol":"udp","address":"192.0.2.3:53"},
+    "stream": {"protocol":"tcp","address":"192.0.2.4:53"}
+  },
+  "rules": [
+    {"domain":["www.example.org"],"resolver":"second"},
+    {"suffix":["example.org"],"resolver":"regional"},
+    {"suffix":["example.net"],"resolver":"stream"}
+  ]
+}
+```
+
+- DNS 规则按顺序匹配。精确域名用 `domain`，主域及其子域用 `suffix`。每个上游独立按 TTL 缓存，负缓存最多 60 秒。TCP 与 UDP 的直连域名按此解析，失败不会回退到其他上游。控制面、四层中转和 SOCKS 服务器本身使用系统 DNS。经 SOCKS 传递的目标域名仍由对端解析。
+- `strategy` 可选 `auto`、`ipv4_first`、`ipv6_first`、`ipv4_only`、`ipv6_only`。双栈 TCP 首选地址仍未连接时，250 毫秒后尝试另一地址族，明确失败会立即继续。UDP 根据本地连接结果选址，无法根据回包超时判定另一条线路更快。客户端指定 IP 时不重解析。
+- `sniff` 为 true 时，检查首个 HTTP Host、TLS ClientHello SNI 和 QUIC Initial 的公开域名。仅用于套餐检查和已有 `group_routes`，不改目标地址，不记录访问域名或载荷。原目标和识别域名任意一方被拒绝时停止转发。已有指定出口优先。识别规则不能替代 Gateway 未下发的套餐数据。
+- 有域名判定需求时，TCP 等待首部最多 350 毫秒再按原目标连接。较晚到达的域名若要求不同出口，会关闭连接。首部上限 32 KiB。QUIC 最多暂存 8 个未完成的数据报且合计不超过 32 KiB。无法从 ECH 获取真实内层域名，纯 IP 或没有公开域名的流量仍按原目标判断。
+
+### TLS 证书和 ECH
+
+- `cert_mode=content` 需要 `cert_content` 证书链和 `key_content` 未加密私钥。无本机证书路径回退。
+- `cert_mode=dns` 使用 `domain`、`email`、`dns_provider=cloudflare`、`dns_env.CLOUDFLARE_DNS_API_TOKEN`。令牌需要目标区域的 Zone Read、DNS Edit 权限。仅使用目标区域授权。首次启动会建立 Let's Encrypt 账户，添加验证 TXT，等候 30 秒后请求验证并清理本次记录。支持通配符。确保机器能访问 Cloudflare 和 ACME，切换前留出签发时间。
+- `cert_mode=http` 使用 HTTP-01。域名公网 TCP 80 必须能访问本机挑战端口，默认 80，可用 `http_port` 指定映射后的端口。不要和业务监听共用挑战端口。
+- 自动签发使用独立的 `MICLOUD_STATE/acme` 缓存，保留该目录以便重启复用。每次配置刷新检查有效期，剩余 30 天或生命周期三分之一时续期，取较短者。签发失败时保留仍有效的证书，10 分钟后重试。首次签发前，整组监听需等证书准备好才启用。预检不发起 ACME 请求、不验证令牌、不改 DNS。
+- TCP TLS 开启 `tls_settings.ech.enabled` 后使用 TLS 1.3，服务端接收内联 X25519 `ECH KEYS`，如提供 `ECH CONFIGS` 则校验一致性。订阅还要分发正确的公开配置。服务端支持不带 ECH 的普通 TLS 1.3 客户端。使用 ECH 的握手由 Verilith TLS、Rust HPKE 和已有的 ring 后端处理。
 
 ## 组合线路和真实 IP（组合线路需新版）
 
@@ -135,7 +221,7 @@ MICLOUD_TRUSTED_PROXIES=192.0.2.10/32,192.0.2.11/32,192.0.2.12/32
 
 ## 套餐与出口（套餐服务限制需新版）
 
-在商品每个周期的「限制访问的服务」中，给初级套餐勾选 AI、影视流媒体，需要时再勾选 YouTube 和 TikTok。中高级套餐保留允许访问的类别。激活时应用购买快照，历史用户不会因修改商品自动被限制。影视流媒体含 Netflix、Disney+ 和 HBO / Max。先匹配代理请求中的目标域名。套餐有限制时，还检查 TCP 首次 HTTP 请求的 Host 和能读取的 TLS ClientHello SNI，最多缓存 32 KiB。域名识别无法覆盖所有纯 IP、ECH、QUIC 或未收录的域名，不能保证识别所有第三方访问。允许访问也不保证第三方服务接受当前地区的出口。
+在商品每个周期的「限制访问的服务」中，给初级套餐勾选 AI、影视流媒体，需要时再勾选 YouTube 和 TikTok。中高级套餐保留允许访问的类别。激活时应用购买快照，历史用户不会因修改商品自动被限制。影视流媒体含 Netflix、Disney+ 和 HBO / Max。先匹配代理请求中的目标域名。套餐有限制时，还检查 TCP 首次 HTTP 请求的 Host 和能读取的 TLS ClientHello SNI，最多缓存 32 KiB。域名识别无法覆盖所有纯 IP、ECH、缺少可识别 Initial 的 QUIC 或未收录的域名，不能保证识别所有第三方访问。允许访问也不保证第三方服务接受当前地区的出口。
 
 套餐拒绝优先，随后按分组路由顺序取首条匹配规则。可按域名、后缀、IP 网段、服务分类和 TCP / UDP 筛选。可放行、拒绝、指定 Linux 网卡或走 SOCKS5。SOCKS5 可再指定连接代理的网卡，仅支持 TCP，遇到 UDP 请求会拒绝。网卡名或代理不可用时不会自动回落到默认出口。需要 UDP 的服务请为 UDP 单独指定可用的直连网卡。示例为下发给机器的单条规则。
 
@@ -161,7 +247,10 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --features interop --test interop
 python3 -I -B tests/observe.py
+cargo build --locked --release
 python3 tests/machine_smoke.py target/release/micloud-node
+go build -mod=readonly -tags interop,with_utls -o target/parity-client ./tests/parity
+python3 -I -B tests/parity/run.py target/release/micloud-node target/parity-client
 ```
 
-互通测试单独使用 Go 客户端。Linux 回环脚本使用模拟 Gateway、36 个 VMess / VLESS 监听、共享 1 万名用户和 100 条 VLESS 连接，检查监控、版本变更、撤权及计费。RSS 仅代表该测试负载，不能推算生产吞吐或相对旧版的降幅。
+协议对照脚本使用项目 go.mod 锁定的 sing-box、sing-anytls 和 sing-vmess 作为客户端和服务端基准。脚本仅连接本机回环，使用临时证书和 4,818 个模拟用户。Go 和 OpenSSL 命令仅用于测试，发布包不包含对照程序。Linux 回环脚本使用模拟 Gateway、36 个 VMess / VLESS 监听、共享 1 万名用户和 100 条 VLESS 连接，检查监控、版本变更、撤权及计费。RSS 仅代表该测试负载，不能推算生产吞吐或相对旧版的降幅。

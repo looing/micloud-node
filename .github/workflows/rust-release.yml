@@ -32,9 +32,14 @@ jobs:
           rustup override set stable
           version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name=="micloud-node") | .version')
           test "$GITHUB_REF_NAME" = "rust-v$version"
+      - name: Set up Go for protocol tests only
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
       - name: Test
         run: |
           cargo test --locked
+          cargo test --locked --features interop --test interop
           python3 -I -B tests/observe.py
       - name: Build and verify Linux bundle
         run: |
@@ -46,10 +51,22 @@ jobs:
           tar -xzf "micloud-node-rs-linux-$(uname -m).tar.gz" -C check
           (cd check && sha256sum -c SHA256SUMS && bash -n install-machine.sh)
           python3 tests/machine_smoke.py check/micloud-node
+      - name: Build and verify single-file upgrade
+        run: |
+          set -euo pipefail
+          bash deploy/make-upgrade.sh "micloud-node-rs-linux-$(uname -m).tar.gz" "micloud-node-rs-upgrade-linux-$(uname -m).run"
+          python3 -I -B tests/upgrade.py "micloud-node-rs-upgrade-linux-$(uname -m).run"
+      - name: Compare packaged node with reference protocol libraries
+        run: |
+          set -euo pipefail
+          go build -mod=readonly -tags interop,with_utls -o target/parity-client ./tests/parity
+          python3 -I -B tests/parity/run.py check/micloud-node target/parity-client
       - uses: actions/upload-artifact@v4
         with:
           name: rust-linux-${{ matrix.arch }}
-          path: micloud-node-rs-linux-${{ matrix.arch }}.tar.gz
+          path: |
+            micloud-node-rs-linux-${{ matrix.arch }}.tar.gz
+            micloud-node-rs-upgrade-linux-${{ matrix.arch }}.run
           if-no-files-found: error
           compression-level: 0
 
@@ -70,9 +87,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sha256sum micloud-node-rs-linux-{x86_64,aarch64}.tar.gz > SHA256SUMS
+          sha256sum micloud-node-rs-linux-{x86_64,aarch64}.tar.gz micloud-node-rs-upgrade-linux-{x86_64,aarch64}.run > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
             --verify-tag --prerelease --latest=false \
             --title "miCloud Node Rust ${GITHUB_REF_NAME#rust-v}" \
-            --notes "Linux 机器模式试用包。先核对 uname -m，验证 SHA256SUMS。现有 v2 机器接口请显式指定 --machine-api legacy 并先执行 --check。详见 [单机试用和回退说明]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/MACHINE-RUST.md)。" \
-            SHA256SUMS micloud-node-rs-linux-{x86_64,aarch64}.tar.gz
+            --notes "Linux 机器模式试用包。先核对 uname -m，验证 SHA256SUMS。已安装 Rust Node 可校验后用 sudo bash 运行对应架构的 .run 升级，沿用原机器身份。首次安装 v2 机器请指定 legacy。详见 [单机试用和回退说明]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/MACHINE-RUST.md)。" \
+            SHA256SUMS micloud-node-rs-linux-{x86_64,aarch64}.tar.gz micloud-node-rs-upgrade-linux-{x86_64,aarch64}.run

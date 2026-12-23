@@ -2,8 +2,7 @@
 use crate::{
     accounting::{Ledger, Session},
     inbound::transfer,
-    outbound,
-    policy::{self, Action, Network, User},
+    policy::User,
     proxy_protocol,
     runtime::Endpoint,
 };
@@ -36,6 +35,48 @@ struct Socket {
     udp: Arc<dyn AsyncUdpSocket>,
     trust: Arc<Vec<IpNet>>,
     origins: Mutex<HashMap<SocketAddr, (IpAddr, Instant)>>,
+    mask: std::sync::RwLock<Option<Salamander>>,
+}
+
+struct Salamander(blake2::Blake2b<blake2::digest::consts::U32>);
+impl std::fmt::Debug for Salamander {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Salamander")
+    }
+}
+impl Salamander {
+    fn new(password: &[u8]) -> Self {
+        use blake2::Digest;
+        Self(blake2::Blake2b::new_with_prefix(password))
+    }
+    fn from_endpoint(ep: &Endpoint) -> Option<Self> {
+        (ep.config.protocol == "hysteria" && ep.config.obfs == "salamander")
+            .then(|| Self::new(ep.config.obfs_password.as_bytes()))
+    }
+    fn apply(&self, data: &mut [u8]) {
+        use blake2::Digest;
+        let (salt, body) = data.split_at_mut(8);
+        let key = self.0.clone().chain_update(salt).finalize();
+        for (i, b) in body.iter_mut().enumerate() {
+            *b ^= key[i % 32];
+        }
+    }
+    fn unpack(&self, buf: &mut [u8], stride: usize) -> Option<(usize, usize)> {
+        if stride <= 8 {
+            return None;
+        }
+        let mut written = 0;
+        for start in (0..buf.len()).step_by(stride) {
+            let end = (start + stride).min(buf.len());
+            if end - start <= 8 {
+                return None;
+            }
+            self.apply(&mut buf[start..end]);
+            buf.copy_within(start + 8..end, written);
+            written += end - start - 8;
+        }
+        Some((written, stride - 8))
+    }
 }
 
 // UDP GRO can place several datagrams from one relay in a single buffer.
@@ -72,13 +113,38 @@ impl AsyncUdpSocket for Socket {
         self.udp.clone().create_io_poller()
     }
     fn try_send(&self, t: &Transmit) -> io::Result<()> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        if let Some(mask) = self.mask.read().unwrap().as_ref() {
+            let segment = t.segment_size.unwrap_or(t.contents.len()).max(1);
+            let mut out =
+                Vec::with_capacity(t.contents.len() + 8 * t.contents.len().div_ceil(segment));
+            for packet in t.contents.chunks(segment) {
+                let offset = out.len();
+                let mut salt = [0; 8];
+                SystemRandom::new()
+                    .fill(&mut salt)
+                    .map_err(|_| io::Error::other("missing entropy"))?;
+                out.extend(salt);
+                out.extend_from_slice(packet);
+                mask.apply(&mut out[offset..]);
+            }
+            return self.udp.try_send(&Transmit {
+                contents: &out,
+                segment_size: t.segment_size.map(|n| n + 8),
+                ..*t
+            });
+        }
         self.udp.try_send(t)
     }
     fn max_receive_segments(&self) -> usize {
         self.udp.max_receive_segments()
     }
     fn max_transmit_segments(&self) -> usize {
-        self.udp.max_transmit_segments()
+        if self.mask.read().unwrap().is_some() {
+            1
+        } else {
+            self.udp.max_transmit_segments()
+        }
     }
     fn poll_recv(
         &self,
@@ -88,15 +154,30 @@ impl AsyncUdpSocket for Socket {
     ) -> Poll<io::Result<usize>> {
         let n = std::task::ready!(self.udp.poll_recv(cx, bufs, meta))?;
         for (buf, m) in bufs[..n].iter_mut().zip(meta.iter_mut()) {
-            if !proxy_protocol::trusted(m.addr.ip(), &self.trust) {
-                continue;
-            }
-            let parsed = strip_proxy(&mut buf[..m.len], m.stride);
+            let trusted = proxy_protocol::trusted(m.addr.ip(), &self.trust);
+            let parsed = if trusted {
+                strip_proxy(&mut buf[..m.len], m.stride)
+            } else {
+                Some((m.addr.ip(), m.len, m.stride))
+            };
             m.len = 0;
             m.stride = 1;
             let Some((ip, len, stride)) = parsed else {
                 continue;
             };
+            let (len, stride) = if let Some(mask) = self.mask.read().unwrap().as_ref() {
+                let Some(result) = mask.unpack(&mut buf[..len], stride) else {
+                    continue;
+                };
+                result
+            } else {
+                (len, stride)
+            };
+            if !trusted {
+                m.len = len;
+                m.stride = stride;
+                continue;
+            }
             let mut origins = self.origins.lock().unwrap();
             if origins.len() >= 65536 && !origins.contains_key(&m.addr) {
                 continue;
@@ -133,6 +214,7 @@ impl Server {
             udp: TokioRuntime.wrap_udp_socket(udp)?,
             trust: ep.trust.clone(),
             origins: Mutex::default(),
+            mask: std::sync::RwLock::new(Salamander::from_endpoint(ep)),
         });
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             Default::default(),
@@ -150,7 +232,9 @@ impl Server {
                 biased;
                 changed=rx.changed()=>{
                     if changed.is_err(){return}
-                    self.endpoint.set_server_config(config(&rx.borrow_and_update()).ok());
+                    let ep=rx.borrow_and_update();
+                    *self.socket.mask.write().unwrap()=Salamander::from_endpoint(&ep);
+                    self.endpoint.set_server_config(config(&ep).ok());
                 }
                 _=gc.tick()=>self.socket.origins.lock().unwrap().retain(|_,(_,t)|t.elapsed()<Duration::from_secs(120)),
                 _=clients.join_next(),if !clients.is_empty()=>{}
@@ -177,6 +261,10 @@ async fn accept(
     ledger: Ledger,
 ) -> Result<()> {
     let ep = changes.borrow_and_update().clone();
+    if let Some(hub) = ep.xhttp.clone() {
+        drop(ep);
+        return hub.serve_h3(incoming, ip, changes, ledger).await;
+    }
     let (connection, _h3, user, session) = timeout(Duration::from_secs(15), async {
         let conn = incoming.await?;
         let mut h3 =
@@ -296,8 +384,7 @@ async fn tcp(
         address(&dest)
     })
     .await??;
-    let action = policy::decide(&ep.config.group_routes, &user, &host, Network::Tcp);
-    let remote = match outbound::tcp(action, &host, port, &ep.config.private_targets).await {
+    let remote = match crate::inspect::Remote::new(&ep, &user, &host, port).await {
         Ok(s) => s,
         Err(e) => {
             send.write_all(&[1, 0, 0]).await?;
@@ -306,11 +393,10 @@ async fn tcp(
         }
     };
     send.write_all(&[0, 0, 0]).await?;
-    let (rd, wr) = remote.into_split();
-    tokio::try_join!(
-        transfer(recv, wr, &session, 0),
-        transfer(rd, send, &session, 1)
-    )?;
+    let (rd, upload) = remote.split(&session);
+    tokio::try_join!(upload.copy(recv), async {
+        transfer(rd.await?, send, &session, 1).await
+    })?;
     Ok(())
 }
 
@@ -384,22 +470,28 @@ async fn udp_peer(
     session: Arc<Session>,
     mut rx: mpsc::Receiver<Bytes>,
 ) -> Result<()> {
-    let action = policy::decide(&ep.config.group_routes, &user, &key.1, Network::Udp);
-    ensure!(!matches!(action, Action::Reject), "denied");
-    let addr = tokio::net::lookup_host((key.1.as_str(), key.2))
-        .await?
-        .next()
-        .context("no address")?;
-    let sock = outbound::udp(action, addr, &ep.config.private_targets).await?;
-    let name = addr.to_string();
+    let mut flow = crate::inspect::Datagrams::default();
+    let sock = loop {
+        let Some(data) = timeout(Duration::from_secs(10), rx.recv()).await? else {
+            return Ok(());
+        };
+        if let Some(sock) = flow
+            .send(&ep, &user, &session, &key.1, key.2, &data)
+            .await?
+        {
+            break sock;
+        }
+    };
+    let name = sock.peer_addr()?.to_string();
     let mut buf = vec![0; 65535];
     let mut seq = 0u16;
     loop {
         tokio::select! {
             packet=rx.recv()=>{
                 let Some(data)=packet else{return Ok(())};
-                session.pace(0,data.len()).await;
-                let n=sock.send(&data).await?;session.record(0,n);
+                if let Some(active)=flow.send(&ep,&user,&session,&key.1,key.2,&data).await?{
+                    ensure!(Arc::ptr_eq(&active,&sock),"UDP route changed");
+                }
             }
             n=sock.recv(&mut buf)=>{
                 let n=n?;session.pace(1,n).await;

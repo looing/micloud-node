@@ -23,6 +23,9 @@ pub struct Forward {
     pub host: String,
     pub port: u16,
     pub udp: bool,
+    /// XHTTP/3 entries share the same public port with HTTP/1.1 and HTTP/2.
+    #[serde(default)]
+    pub dual: bool,
 }
 
 #[derive(Default)]
@@ -44,7 +47,13 @@ impl Forwards {
             Udp(UdpSocket),
         }
         let mut prepared = HashMap::new();
-        for rule in rules {
+        for rule in rules.into_iter().flat_map(|r| {
+            let second = r.dual.then(|| Forward {
+                udp: !r.udp,
+                ..r.clone()
+            });
+            std::iter::once(r).chain(second)
+        }) {
             let key = (rule.listen, rule.udp);
             let new = if self.0.contains_key(&key) {
                 None
@@ -183,8 +192,13 @@ mod tests {
                 host: ip.to_string(),
                 port: udp.local_addr().unwrap().port(),
                 udp: true,
+                dual: true,
             };
             f.apply(ip, vec![rule.clone()]).await.unwrap();
+            assert!(f.0.contains_key(&(listen, false)) && f.0.contains_key(&(listen, true)));
+            let stream = TcpListener::bind((ip, rule.port)).await.unwrap();
+            let _source = TcpStream::connect((ip, listen)).await.unwrap();
+            let _accepted = stream.accept().await.unwrap();
             let client = UdpSocket::bind((ip, 0)).await.unwrap();
             for _ in 0..2 {
                 client.send_to(b"ping", (ip, listen)).await.unwrap();
@@ -198,10 +212,12 @@ mod tests {
                 assert_eq!(&buf[..n], b"pong");
             }
             rule.udp = false;
+            rule.dual = false;
             for _ in 0..2 {
                 let target = TcpListener::bind((ip, 0)).await.unwrap();
                 rule.port = target.local_addr().unwrap().port();
                 f.apply(ip, vec![rule.clone()]).await.unwrap();
+                assert!(!f.0.contains_key(&(listen, true)));
                 let mut source = TcpStream::connect((ip, listen)).await.unwrap();
                 source.write_all(b"ping").await.unwrap();
                 let (mut remote, _) = target.accept().await.unwrap();

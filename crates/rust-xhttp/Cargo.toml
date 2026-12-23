@@ -1,0 +1,26 @@
+[package]
+name = "rust-xhttp"
+version = "0.2.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+repository = "https://github.com/jacek4yang/rust-xhttp"
+
+[features]
+test-client = []
+
+[dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
+base64 = "0.22"
+blake3 = "1.5"
+bytes = "1"
+chacha20poly1305 = "0.10"
+ctr = "0.9"
+http = "1"
+ml-kem = { version = "0.2", features = ["deterministic", "zeroize"] }
+rand = "0.8"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util","macros","rt"] }
+x25519-dalek = { version = "2", features = ["static_secrets","zeroize"] }
+zeroize = "1"

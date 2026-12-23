@@ -2,7 +2,6 @@
 use crate::{
     accounting::Session,
     inbound::target,
-    outbound,
     policy::{self, Action, Network, User},
     runtime::Endpoint,
 };
@@ -132,7 +131,7 @@ pub(crate) async fn authenticate(
         b"VMess Header AEAD Nonce_Length",
     )?;
     let len = u16::from_be_bytes(size[..].try_into()?) as usize;
-    ensure!((46..=512).contains(&len), "bad header length");
+    ensure!((42..=512).contains(&len), "bad header length");
     let mut data = vec![0; len + 16];
     io.read_exact(&mut data).await?;
     let header = open(&data, b"VMess Header AEAD Key", b"VMess Header AEAD Nonce")?;
@@ -146,16 +145,21 @@ pub(crate) async fn authenticate(
     let method = header[35] & 15;
     let option = header[34];
     ensure!(
-        (method == 3 || method == 4) && option & 1 != 0 && option & !13 == 0,
+        (method == 3 || method == 4) && option & 1 != 0 && option & !29 == 0,
         "unsupported VMess options"
     );
     let network = match header[37] {
-        1 => Network::Tcp,
+        1 | 3 => Network::Tcp,
         2 => Network::Udp,
         _ => anyhow::bail!("unsupported command"),
     };
     let mut address = &header[38..];
-    let (host, port) = target(&mut address, true).await?;
+    let mux = header[37] == 3;
+    let (host, port) = if mux {
+        (String::new(), 0)
+    } else {
+        target(&mut address, true).await?
+    };
     ensure!(
         address.len() == (header[35] >> 4) as usize + 4,
         "bad header padding"
@@ -180,24 +184,26 @@ pub(crate) async fn authenticate(
         b"AEAD Resp Header Key",
         b"AEAD Resp Header IV",
     )?);
+    let mut down = Frames::new(resp_key, resp_iv, method, option, key, iv)?;
+    down.output = response;
     Ok((
         ep.accounts.by_id[&account.uid].clone(),
         Request {
+            mux,
             host,
             port,
             network,
-            response,
-            up: Frames::new(key, iv, method, option)?,
-            down: Frames::new(resp_key, resp_iv, method, option)?,
+            up: Frames::new(key, iv, method, option, key, iv)?,
+            down,
         },
     ))
 }
 
 pub(crate) struct Request {
+    mux: bool,
     host: String,
     port: u16,
     network: Network,
-    response: Vec<u8>,
     up: Frames,
     down: Frames,
 }
@@ -206,26 +212,67 @@ enum Cipher {
     Aes(Box<Aes128Gcm>),
     Chacha(ChaCha20Poly1305),
 }
+impl Cipher {
+    fn new(method: u8, key: &[u8]) -> Result<Self> {
+        if method == 3 {
+            return Ok(Self::Aes(Box::new(Aes128Gcm::new_from_slice(key)?)));
+        }
+        let a = Md5::digest(key);
+        let b = Md5::digest(a);
+        Ok(Self::Chacha(ChaCha20Poly1305::new_from_slice(
+            &[a, b].concat(),
+        )?))
+    }
+    fn open(&self, nonce: &[u8; 12], data: &mut Vec<u8>) -> Result<()> {
+        match self {
+            Self::Aes(c) => c.decrypt_in_place(nonce.into(), b"", data),
+            Self::Chacha(c) => c.decrypt_in_place(nonce.into(), b"", data),
+        }
+        .map_err(|_| anyhow::anyhow!("invalid VMess frame"))
+    }
+    fn seal(&self, nonce: &[u8; 12], data: &mut Vec<u8>) -> Result<()> {
+        match self {
+            Self::Aes(c) => c.encrypt_in_place(nonce.into(), b"", data),
+            Self::Chacha(c) => c.encrypt_in_place(nonce.into(), b"", data),
+        }
+        .map_err(|_| anyhow::anyhow!("VMess frame encoding"))
+    }
+}
 struct Frames {
+    output: Vec<u8>,
     cipher: Cipher,
+    length: Option<(Cipher, [u8; 12])>,
     nonce: [u8; 12],
     seq: u32,
     mask: Shake128Reader,
     option: u8,
 }
 impl Frames {
-    fn new(key: &[u8], iv: &[u8], method: u8, option: u8) -> Result<Self> {
-        let cipher = if method == 3 {
-            Cipher::Aes(Box::new(Aes128Gcm::new_from_slice(key)?))
+    fn new(
+        key: &[u8],
+        iv: &[u8],
+        method: u8,
+        option: u8,
+        request_key: &[u8],
+        request_iv: &[u8],
+    ) -> Result<Self> {
+        let cipher = Cipher::new(method, key)?;
+        // In sing-vmess the authenticated length uses the request material
+        // for both directions. The data records keep their directional keys.
+        let length = if option & 16 != 0 {
+            Some((
+                Cipher::new(method, &kdf(request_key, &[b"auth_len"])[..16])?,
+                request_iv[..12].try_into()?,
+            ))
         } else {
-            let a = Md5::digest(key);
-            let b = Md5::digest(a);
-            Cipher::Chacha(ChaCha20Poly1305::new_from_slice(&[a, b].concat())?)
+            None
         };
         let mut shake = Shake128::default();
         sha3::digest::Update::update(&mut shake, iv);
         Ok(Self {
+            output: Vec::new(),
             cipher,
+            length,
             nonce: iv[..12].try_into()?,
             seq: 0,
             mask: shake.finalize_xof(),
@@ -235,6 +282,9 @@ impl Frames {
     fn advance(&mut self) -> Result<(usize, u16)> {
         let seq = u16::try_from(self.seq).context("VMess frame limit")?;
         self.nonce[..2].copy_from_slice(&seq.to_be_bytes());
+        if let Some((_, nonce)) = &mut self.length {
+            nonce[..2].copy_from_slice(&seq.to_be_bytes())
+        }
         self.seq += 1;
         let mut next = || {
             let mut b = [0; 2];
@@ -246,12 +296,23 @@ impl Frames {
         } else {
             0
         };
-        let mask = if self.option & 4 != 0 { next() } else { 0 };
+        let mask = if self.length.is_none() && self.option & 4 != 0 {
+            next()
+        } else {
+            0
+        };
         Ok((padding, mask))
     }
     async fn read(&mut self, io: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
         let (padding, mask) = self.advance()?;
-        let len = (io.read_u16().await? ^ mask) as usize;
+        let len = if let Some((cipher, nonce)) = &self.length {
+            let mut encoded = vec![0; 18];
+            io.read_exact(&mut encoded).await?;
+            cipher.open(nonce, &mut encoded)?;
+            usize::from(u16::from_be_bytes(encoded[..].try_into()?)) + 16
+        } else {
+            (io.read_u16().await? ^ mask) as usize
+        };
         ensure!(
             (padding + 16..=16512).contains(&len),
             "invalid frame length"
@@ -259,27 +320,32 @@ impl Frames {
         let mut data = vec![0; len];
         io.read_exact(&mut data).await?;
         data.truncate(len - padding);
-        match &self.cipher {
-            Cipher::Aes(c) => c.decrypt_in_place((&self.nonce).into(), b"", &mut data),
-            Cipher::Chacha(c) => c.decrypt_in_place((&self.nonce).into(), b"", &mut data),
-        }
-        .map_err(|_| anyhow::anyhow!("invalid payload"))?;
+        self.cipher.open(&self.nonce, &mut data)?;
         Ok(data)
     }
     async fn write(&mut self, io: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<()> {
         let (padding, mask) = self.advance()?;
         let mut packet = data.to_vec();
-        match &self.cipher {
-            Cipher::Aes(c) => c.encrypt_in_place((&self.nonce).into(), b"", &mut packet),
-            Cipher::Chacha(c) => c.encrypt_in_place((&self.nonce).into(), b"", &mut packet),
-        }
-        .map_err(|_| anyhow::anyhow!("payload encoding"))?;
+        self.cipher.seal(&self.nonce, &mut packet)?;
         let size = packet.len() + padding;
         while packet.len() < size {
             packet.extend(uuid::Uuid::new_v4().as_bytes())
         }
-        io.write_u16((size as u16) ^ mask).await?;
-        io.write_all(&packet[..size]).await?;
+        // Only send the response header with the first application frame.
+        // An early-data WS client may still be parsing the 101 upgrade when
+        // we authenticate the VMess request carried in the HTTP headers.
+        let mut wire = std::mem::take(&mut self.output);
+        if let Some((cipher, nonce)) = &self.length {
+            let mut encoded = u16::try_from(size - 16)?.to_be_bytes().to_vec();
+            cipher.seal(nonce, &mut encoded)?;
+            wire.extend_from_slice(&encoded)
+        } else {
+            wire.extend_from_slice(&(u16::try_from(size)? ^ mask).to_be_bytes())
+        }
+        wire.extend_from_slice(&packet[..size]);
+        io.write_all(&wire).await?;
+        wire.clear();
+        self.output = wire;
         io.flush().await?;
         Ok(())
     }
@@ -288,29 +354,72 @@ impl Frames {
 impl Request {
     pub async fn serve(
         mut self,
-        mut io: BoxTransport,
-        ep: &crate::runtime::Active,
-        user: &User,
-        session: &Session,
+        io: BoxTransport,
+        ep: &Arc<crate::runtime::Active>,
+        user: &Arc<User>,
+        session: &Arc<Session>,
     ) -> Result<()> {
+        if self.mux {
+            let (mut rd, mut wr) = tokio::io::split(io);
+            let (app, pipe) = tokio::io::duplex(65536);
+            let (mut from_mux, mut to_mux) = tokio::io::split(pipe);
+            let upload = async {
+                loop {
+                    let data = self.up.read(&mut rd).await?;
+                    if data.is_empty() {
+                        return Ok(());
+                    }
+                    to_mux.write_all(&data).await?;
+                }
+            };
+            let download = async {
+                let mut buf = vec![0; 8192];
+                loop {
+                    let n = from_mux.read(&mut buf).await?;
+                    self.down.write(&mut wr, &buf[..n]).await?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                }
+            };
+            let mux = crate::mux::serve(
+                app,
+                crate::mux::Format::Mux,
+                ep.clone(),
+                user.clone(),
+                session.clone(),
+            );
+            return tokio::select! {r=upload=>r,r=download=>r,r=mux=>r};
+        }
         let action = policy::decide(&ep.config.group_routes, user, &self.host, self.network);
         ensure!(!matches!(action, Action::Reject), "denied");
-        io.write_all(&self.response).await?;
         let (mut read, mut write) = tokio::io::split(io);
         if self.network == Network::Udp {
-            let dest = tokio::net::lookup_host((self.host.as_str(), self.port))
-                .await?
-                .next()
-                .context("no address")?;
-            let sock = outbound::udp(action, dest, &ep.config.private_targets).await?;
+            let mut flow = crate::inspect::Datagrams::default();
+            let sock = loop {
+                let data = self.up.read(&mut read).await?;
+                if data.is_empty() {
+                    return Ok(());
+                }
+                if let Some(sock) = flow
+                    .send(ep, user, session, &self.host, self.port, &data)
+                    .await?
+                {
+                    break sock;
+                }
+            };
             let upload = async {
                 loop {
                     let data = self.up.read(&mut read).await?;
                     if data.is_empty() {
                         return Ok::<_, anyhow::Error>(());
                     }
-                    session.pace(0, data.len()).await;
-                    session.record(0, sock.send(&data).await?);
+                    if let Some(active) = flow
+                        .send(ep, user, session, &self.host, self.port, &data)
+                        .await?
+                    {
+                        ensure!(std::sync::Arc::ptr_eq(&active, &sock), "UDP route changed");
+                    }
                 }
             };
             let download = async {
@@ -325,21 +434,20 @@ impl Request {
             };
             return tokio::select! {r=upload=>r,r=download=>r};
         }
-        let remote =
-            outbound::tcp(action, &self.host, self.port, &ep.config.private_targets).await?;
-        let (mut rd, mut wr) = remote.into_split();
+        let remote = crate::inspect::Remote::new(ep, user, &self.host, self.port).await?;
+        let (rd, mut checked) = remote.split(session);
         let upload = async {
-            let mut checked = crate::inspect::Upload::new(session);
             loop {
                 let bytes = self.up.read(&mut read).await?;
                 if bytes.is_empty() {
-                    wr.shutdown().await?;
+                    checked.shutdown().await?;
                     return Ok::<_, anyhow::Error>(());
                 }
-                checked.send(&mut wr, &bytes).await?;
+                checked.send(&bytes).await?;
             }
         };
         let download = async {
+            let mut rd = rd.await?;
             let mut buf = vec![0; 8192];
             loop {
                 let n = rd.read(&mut buf).await?;
@@ -363,5 +471,27 @@ mod tests {
         let auth = *uuid::Uuid::new_v4().as_bytes();
         super::remember(auth).unwrap();
         assert!(super::remember(auth).is_err());
+    }
+
+    #[tokio::test]
+    async fn first_frame_carries_response_exactly_once() -> anyhow::Result<()> {
+        for method in [3, 4] {
+            for option in [5, 13, 29] {
+                let make =
+                    || super::Frames::new(&[3; 16], &[4; 16], method, option, &[1; 16], &[2; 16]);
+                let mut writer = make()?;
+                writer.output = b"response".to_vec();
+                let mut wire = Vec::new();
+                writer.write(&mut wire, b"one").await?;
+                writer.write(&mut wire, b"another frame").await?;
+                assert!(wire.starts_with(b"response"));
+                let mut input = &wire[8..];
+                let mut reader = make()?;
+                assert_eq!(reader.read(&mut input).await?, b"one");
+                assert_eq!(reader.read(&mut input).await?, b"another frame");
+                assert!(input.is_empty());
+            }
+        }
+        Ok(())
     }
 }

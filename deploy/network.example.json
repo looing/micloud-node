@@ -1,0 +1,4 @@
+{
+  "sniff": true,
+  "strategy": "ipv4_first"
+}

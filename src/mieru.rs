@@ -1,12 +1,7 @@
 //! Mieru v3 over a TCP underlay. Each authenticated stream carries independent
 //! SOCKS requests. A session can never change its account or reuse a destination's decision.
-use crate::{
-    accounting::Session,
-    inbound, outbound,
-    policy::{self, Action, Network, User},
-    runtime::Endpoint,
-};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{accounting::Session, inbound, policy::User, runtime::Endpoint};
+use anyhow::{Result, bail, ensure};
 use anytls::BoxTransport;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::Aead};
 use ring::{
@@ -329,8 +324,7 @@ async fn serve_one(
     let mut response = Frame::new(REPLY, id, seq);
     response.body = vec![5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     let remote = if cmd == 1 {
-        let action = policy::decide(&ep.config.group_routes, user, &host, Network::Tcp);
-        match outbound::tcp(action, &host, port, &ep.config.private_targets).await {
+        match crate::inspect::Remote::new(ep, user, &host, port).await {
             Ok(conn) => Some(conn),
             Err(err) => {
                 response.body[1] = 2;
@@ -343,8 +337,9 @@ async fn serve_one(
     };
     sender.send(response).await?;
     if let Some(socket) = remote {
-        let (mut rd, wr) = socket.into_split();
+        let (rd, upload) = socket.split(session);
         let download = async {
+            let mut rd = rd.await?;
             let mut buf = vec![0; 8192];
             loop {
                 let n = rd.read(&mut buf).await?;
@@ -365,10 +360,11 @@ async fn serve_one(
             }
         };
         tokio::select! {
-            r=inbound::transfer(input,wr,session,0)=>r,
+            r=upload.copy(input)=>r,
             r=download=>r,
         }
     } else {
+        let mut flow = crate::inspect::Datagrams::default();
         let mut buf = vec![0; 65535];
         loop {
             ensure!(
@@ -383,15 +379,10 @@ async fn serve_one(
             );
             let mut payload = &buf[3..len];
             let (host, port) = inbound::target(&mut payload, false).await?;
-            let action = policy::decide(&ep.config.group_routes, user, &host, Network::Udp);
-            ensure!(!matches!(action, Action::Reject), "denied");
-            let peer = tokio::net::lookup_host((host.as_str(), port))
-                .await?
-                .next()
-                .context("no UDP target")?;
-            let socket = outbound::udp(action, peer, &ep.config.private_targets).await?;
-            session.pace(0, payload.len()).await;
-            session.record(0, socket.send(payload).await?);
+            let Some(socket) = flow.send(ep, user, session, &host, port, payload).await? else {
+                continue;
+            };
+            let peer = socket.peer_addr()?;
             let mut body = vec![0; 6];
             match peer.ip() {
                 std::net::IpAddr::V4(ip) => {

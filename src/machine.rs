@@ -1,7 +1,7 @@
 mod legacy;
 
 use crate::policy::{Rule, User};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, Url};
 use serde::Deserialize;
@@ -94,6 +94,8 @@ pub struct Config {
     pub version: u8,
     #[serde(default)]
     pub obfs: String,
+    #[serde(default, rename = "obfs-password", alias = "obfs_password")]
+    pub obfs_password: String,
     pub server_port: u16,
     #[serde(skip)]
     pub(crate) relay_groups: Option<Vec<i32>>,
@@ -105,7 +107,7 @@ pub struct Config {
     pub network: String,
     #[serde(default)]
     pub tls: u8,
-    #[serde(default)]
+    #[serde(default, alias = "paddingScheme")]
     pub padding_scheme: Vec<String>,
     #[serde(default, rename = "networkSettings")]
     pub transport: Value,
@@ -125,12 +127,38 @@ pub struct Config {
     pub multiplex: Option<Value>,
 }
 
-#[derive(Deserialize, Clone, PartialEq)]
+impl Config {
+    pub fn xhttp_h3(&self) -> Result<bool> {
+        if !matches!(self.network.as_str(), "xhttp" | "splithttp") {
+            return Ok(false);
+        }
+        if let Some(flag) = self
+            .transport
+            .get("http3")
+            .or_else(|| self.transport["extra"].get("http3"))
+        {
+            return flag.as_bool().context("XHTTP http3 must be boolean");
+        }
+        Ok([&self.transport["alpn"], &self.tls_settings["alpn"]]
+            .iter()
+            .any(|v| {
+                v.as_array().is_some_and(|a| a.iter().any(|p| p == "h3"))
+                    || v.as_str()
+                        .is_some_and(|list| list.split(',').any(|p| p.trim() == "h3"))
+            }))
+    }
+}
+
+#[derive(Deserialize, Clone, PartialEq, Default)]
+#[serde(default)]
 pub struct Certificate {
     pub cert_mode: String,
-    #[serde(default)]
+    pub domain: String,
+    pub email: String,
+    pub http_port: String,
+    pub dns_provider: String,
+    pub dns_env: HashMap<String, String>,
     pub cert_content: String,
-    #[serde(default)]
     pub key_content: String,
 }
 
