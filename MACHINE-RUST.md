@@ -20,7 +20,7 @@ grep -F "  $file" SHA256SUMS | sha256sum -c - && sudo bash "./$file"
 
 ## 在现有站点只换一台落地机
 
-0.3.3 支持两种机器接口。默认 `snapshot` 对接新版 Gateway。显式指定 `MICLOUD_MACHINE_API=legacy` 可对接原版 Gateway 的 v2 机器接口，沿用现有机器 ID、机器令牌、订阅和节点端口。两种模式之间不会自动切换。旧站点灰度无需部署新 Panel 或新 Gateway，也无需数据库迁移。旧版按单个节点 ID 和共享 WebAPI 密钥接入的服务器不适用。
+0.3.4 支持两种机器接口。默认 `snapshot` 对接新版 Gateway。显式指定 `MICLOUD_MACHINE_API=legacy` 可对接原版 Gateway 的 v2 机器接口，沿用现有机器 ID、机器令牌、订阅和节点端口。两种模式之间不会自动切换。旧站点灰度无需部署新 Panel 或新 Gateway，也无需数据库迁移。旧版按单个节点 ID 和共享 WebAPI 密钥接入的服务器不适用。
 
 切换单位是**一台机器上的所有直连落地监听**。先挑低流量、无旧隧道任务的一台，核对其所有启用节点。旧 Gateway 按 `type=1`、`node_type=0` 列出落地，列表不区分维护状态。旧版转发、线路独立授权和新版套餐限制不随本次切换启用。已有用户分组、限速、设备限制与支持的分组路由仍生效。请勿在旧面板对这台机器下发 Agent 运维任务或运行原来的一键部署。旧 Gateway 可能把任务交给监控连接，Rust 不执行这些任务。
 
@@ -75,6 +75,34 @@ sudo systemctl enable --now "$old"
 
 待补账文件数大于零时保留整个状态目录。旧服务不能代为补报。恢复同一机器身份与 Rust 上报链路后再核对原批次。紧急回退可先恢复业务，勿手工重复扣量或删除待补账文件。旧服务恢复后再次验证客户端与账单。
 
+### 运行日志
+
+在 `/etc/micloud-node-rs/local.env` 中按需设置以下三项，默认为下列值。保留已有配置，修改后重启服务会断开本机现有连接。
+
+```ini
+MICLOUD_LOG_LEVEL=warn
+MICLOUD_LOG_ACCESS=false
+MICLOUD_LOG_SUMMARY_INTERVAL=60
+```
+
+| 等级 | 连接日志 |
+| --- | --- |
+| error | 监听接收错误。保留启动、配置生效、监控与计费等服务诊断，供升级和故障排查使用。 |
+| warn | 按节点和协议汇总非零异常与 REALITY 转发。无事件时保持安静。 |
+| info | 另报认证成功数、活动会话、在线用户和新写入待上报文件的上下行字节。 |
+| debug | 增加脱敏事件样本。临时排查后恢复 warn。 |
+
+汇总周期为 5 到 3600 秒。只有显式打开 `MICLOUD_LOG_ACCESS=true` 才会采样认证成功事件，error 等级除外。所有协议每周期共享 64 条调试和访问样本额度，队列满时舍弃样本，汇总仍计数。连接诊断不输出账号、密码、地址、目标域名或凭据。日志级别不改变服务启动确认消息。
+
+```bash
+sudo journalctl -u micloud-node-rs -f -o cat
+```
+
+- `auth_failed` 为认证失败，`handshake_failed` 和 `handshake_timeout` 为握手错误和超时，`reality_forward` 表示转到目标站，包含普通 HTTPS 请求，不能直接据此判断恶意访问或节点故障。
+- `denied` 为策略拒绝，`device_limit` 为设备限制，`dns_failed` 为解析失败，`connect_failed` 和 `connect_timeout` 为连接失败和超时。`io_failed` 包括其他未分类失败。`samples_suppressed` 为舍弃的逐条样本数。
+- `active_connections` 统计已认证会话，`online_users` 按节点内账号去重。复用协议的一条会话可能承载多个子流。事件可来自子流，不能相加推算失败连接比例。
+- `staged_up_bytes` 和 `staged_down_bytes` 为周期内新落盘的原始字节，按上报批次更新，不包含重传。以 Gateway 的计费结果为准。
+
 ### 灰度观察
 
 发行包包含 [脱敏采集脚本](deploy/micloud-observe.py)。脚本需要 Python 3，仅观察本机 systemd 状态、进程资源、计费文件计数及日志事件类别。每分钟记录一次，参数为小时数，最长 168 小时。它不写入原始日志、令牌、IP、机器 ID、账号或证书。输出仅 root 可读，重启系统后需要重新启动采集。
@@ -85,6 +113,8 @@ sudo systemd-run --unit=micloud-observe --collect /usr/bin/python3 -I -B /usr/lo
 sudo journalctl -u micloud-observe -n 10 --no-pager
 ```
 
+升级包只更换 Node 程序。若已单独安装采集脚本，需替换脚本并重启采集任务。新版兼容旧日志。JSONL 的 events 按汇总内次数累计，忽略调试和访问样本，node_metrics 按节点 ID 和协议分组，在线人数和连接数取最新值。仅在本采集窗口收到汇总时才有相应数据，窗口边界和服务周期可能不同。
+
 输出路径为 `/var/log/micloud-observe-*.jsonl`。重点观察是否持续重启、内存或文件描述符持续增长、配置报错、监控掉线、计费文件持续堆积。分析时只分享该统计文件，另行记录客户端问题的发生时间和协议。
 
 ## 全站迁移到新版 snapshot 接口（单机灰度跳过）
@@ -93,7 +123,7 @@ sudo journalctl -u micloud-observe -n 10 --no-pager
 2. 在「服务器管理」建立一台测试机器。「机器接入」填写 Gateway 的 HTTPS 根地址，例如 `https://gateway.example.org`。网关前的反向代理应允许 `/api/v2/server/machine/agent` 的 WebSocket 升级，并转发 Authorization。
 3. 在「节点管理」选择协议、绑定机器、填写用户连接地址和端口。仅当公网端口与机器监听端口不同才勾选单独设置服务端口。每台机器上的所有节点和转发入口使用独立端口。落地服务器地址须可从入口直接到达。TLS 模式提供完整 PEM 证书链、对应未加密私钥和匹配证书的 SNI。中转订阅仍使用落地的 SNI。
 4. 迁移前逐台核对全部启用的节点。旧版 Mux、自定义出站 JSON、请求头取 IP、文件路径证书等设置需要先处理。将出站迁到分组路由，确认提示后再保存。旧线路不会自动改写或接管。请避免同时启用同端口的两套服务。
-5. 先确认测试机器版本显示为 `rust/0.3.3`，再用真实客户端验证直连、入口、套餐、出口 IP 和账单。若失败，停用测试服务，恢复之前保存的节点配置，再启用原服务。旧版节点的安装包与配置保持独立。切回旧版前确认待重传的计费文件已处理。
+5. 先确认测试机器版本显示为 `rust/0.3.4`，再用真实客户端验证直连、入口、套餐、出口 IP 和账单。若失败，停用测试服务，恢复之前保存的节点配置，再启用原服务。旧版节点的安装包与配置保持独立。切回旧版前确认待重传的计费文件已处理。
 
 ## 构建及安装
 
@@ -126,7 +156,7 @@ MICLOUD_TRUSTED_PROXIES=192.0.2.10/32,192.0.2.11/32,192.0.2.12/32
 
 示例为文档专用地址。换成入口连接落地时的**实际源 IP**，仅直连时省略可信列表。使用非 systemd 启动时可用 `MICLOUD_STATE` 指定持久化目录，默认是当前工作目录下的 `micloud-state`。
 
-## 0.3.3 协议与传输
+## 0.3.4 协议与传输
 
 | 选择 | 支持范围 | 约束 |
 | --- | --- | --- |

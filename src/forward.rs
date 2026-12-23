@@ -1,6 +1,6 @@
 //! L4 forwarding. Only the landing process authenticates and accounts for traffic.
 use crate::proxy_protocol;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -82,27 +82,30 @@ impl Forwards {
 }
 async fn tcp(listener: TcpListener, mut rx: watch::Receiver<Forward>) {
     let mut tasks = JoinSet::new();
+    let mut stats = crate::logging::node(rx.borrow().id, "forward_tcp");
     loop {
         tokio::select! {
             biased;
-            changed=rx.changed()=>{if changed.is_err(){return} tasks.abort_all();}
+            changed=rx.changed()=>{if changed.is_err(){return} tasks.abort_all();stats=crate::logging::node(rx.borrow().id,"forward_tcp");}
             _=tasks.join_next(),if !tasks.is_empty()=>{}
             incoming=listener.accept()=>{
-                let Ok((mut source,peer))=incoming else {sleep(Duration::from_millis(200)).await;continue};
+                let Ok((mut source,peer))=incoming else {stats.event(crate::logging::Event::Accept);sleep(Duration::from_millis(200)).await;continue};
                 let rule=rx.borrow().clone();
-                tasks.spawn(async move{
-                    let mut remote=timeout(Duration::from_secs(10),TcpStream::connect((rule.host.as_str(),rule.port))).await??;
+                tasks.spawn(stats.clone().observe(async move{
+                    let mut remote=timeout(Duration::from_secs(10),TcpStream::connect((rule.host.as_str(),rule.port))).await
+                        .context(crate::logging::Event::ConnectTimeout)?.context(crate::logging::Event::Connect)?;
                     let header=proxy_protocol::encode(peer,source.local_addr()?,false);
                     remote.write_all(&header).await?;
                     copy_bidirectional(&mut source,&mut remote).await?;
                     Ok::<(),anyhow::Error>(())
-                });
+                }));
             }
         }
     }
 }
 
 async fn udp(listener: Arc<UdpSocket>, mut rx: watch::Receiver<Forward>) {
+    let mut stats = crate::logging::node(rx.borrow().id, "forward_udp");
     let mut peers: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
     let mut buf = vec![0; 65535];
     let mut tasks = JoinSet::new();
@@ -111,19 +114,19 @@ async fn udp(listener: Arc<UdpSocket>, mut rx: watch::Receiver<Forward>) {
             biased;
             changed=rx.changed()=>{
                 if changed.is_err(){return}
-                peers.clear();tasks=JoinSet::new();
+                peers.clear();tasks=JoinSet::new();stats=crate::logging::node(rx.borrow().id,"forward_udp");
             }
             result=tasks.join_next(),if !tasks.is_empty()=>{
                 if let Some(Ok(peer))=result{peers.remove(&peer);}
             }
             packet=listener.recv_from(&mut buf)=>{
-                let Ok((len,peer))=packet else {sleep(Duration::from_millis(100)).await;continue};
+                let Ok((len,peer))=packet else {stats.event(crate::logging::Event::Accept);sleep(Duration::from_millis(100)).await;continue};
                 if !peers.contains_key(&peer) && peers.len()>=4096 {continue}
                 let tx=peers.entry(peer).or_insert_with(||{
                     let (tx,packets)=mpsc::channel(8);
-                    let rule=rx.borrow().clone();let socket=listener.clone();
+                    let rule=rx.borrow().clone();let socket=listener.clone();let stats=stats.clone();
                     tasks.spawn(async move{
-                        let _=association(socket,peer,rule,packets).await;
+                        stats.result(&association(socket,peer,rule,packets).await);
                         peer
                     });
                     tx
@@ -144,7 +147,9 @@ async fn association(
         Duration::from_secs(10),
         lookup_host((rule.host.as_str(), rule.port)),
     )
-    .await??
+    .await
+    .context(crate::logging::Event::Dns)?
+    .context(crate::logging::Event::Dns)?
     .next()
     .ok_or_else(|| anyhow::anyhow!("unresolved target"))?;
     let remote = UdpSocket::bind(if target.is_ipv4() {

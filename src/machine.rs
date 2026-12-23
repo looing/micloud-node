@@ -334,7 +334,7 @@ impl Machine {
         let mut sample = Monitor::new();
         while !events.is_closed() {
             if let Err(e) = self.watch(&events, &mut sample).await {
-                eprintln!("monitor disconnected: {e}")
+                eprintln!("monitor disconnected: {}", crate::logging::reason(&e))
             }
             sleep(Duration::from_secs(5)).await;
         }

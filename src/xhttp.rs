@@ -486,8 +486,14 @@ impl Hub {
         let hub = self.clone();
         let (mut cancel, held) = oneshot::channel::<()>();
         tokio::spawn(async move {
-            let session =
-                inbound::serve_inner(Box::new(app), ip, changes, ledger, ep, Arc::default());
+            let session = ep.stats.clone().observe(inbound::serve_inner(
+                Box::new(app),
+                ip,
+                changes,
+                ledger,
+                ep,
+                Arc::default(),
+            ));
             let upload = async {
                 if let Some(q) = queue {
                     packets(q, wr, hub.backlog).await

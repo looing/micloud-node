@@ -262,7 +262,9 @@ impl Request {
                         let (sender, ep, session, user) =
                             (output.clone(), ep.clone(), session.clone(), user.clone());
                         let handle = streams.spawn(async move {
-                            let _ = serve_one(id, server, &sender, &ep, &user, &session).await;
+                            ep.stats.result(
+                                &serve_one(id, server, &sender, &ep, &user, &session).await,
+                            );
                             let _ = sender.send(Frame::new(CLOSE, id, 0)).await;
                             id
                         });

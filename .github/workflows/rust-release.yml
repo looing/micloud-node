@@ -51,6 +51,7 @@ jobs:
           tar -xzf "micloud-node-rs-linux-$(uname -m).tar.gz" -C check
           (cd check && sha256sum -c SHA256SUMS && bash -n install-machine.sh)
           python3 tests/machine_smoke.py check/micloud-node
+          python3 -I -B tests/logging_smoke.py check/micloud-node
       - name: Build and verify single-file upgrade
         run: |
           set -euo pipefail

@@ -295,11 +295,13 @@ pub async fn serve(
                     key.clone(),
                 );
                 let handle = jobs.spawn(async move {
+                    let stats = ep.stats.clone();
                     let result = if network == 2 {
                         udp_worker(k.clone(), queue, out.clone(), ep, user, session).await
                     } else {
                         tcp_worker(k.clone(), queue, out.clone(), ep, user, session).await
                     };
+                    stats.result(&result);
                     if network == 1 || result.is_err() {
                         let _ = out
                             .send(Answer {

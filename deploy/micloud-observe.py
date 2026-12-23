@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only Linux/systemd diagnostics for micloud-node-rs 0.2.x.
+"""Read-only Linux/systemd diagnostics for micloud-node-rs.
 Run with sudo systemd-run --unit=micloud-observe --collect /usr/bin/python3 -I -B /absolute/path/micloud-observe.py 24
 Output is a new mode-0600 file in /var/log. No sockets, account IDs, hostnames, credentials or raw messages are exported.
 """
@@ -67,13 +67,53 @@ def classify(line):
             return category
     return "other"
 
-def errors(start, end):
+PROTOCOLS = {"vless", "vmess", "trojan", "anytls", "hysteria", "mieru", "forward_tcp", "forward_udp", "other"}
+EVENTS = {"auth_failed", "reality_forward", "handshake_failed", "handshake_timeout",
+          "denied", "device_limit", "dns_failed", "connect_failed", "connect_timeout",
+          "io_failed", "accept_failed", "samples_suppressed"}
+GAUGES = {"active_connections", "online_users"}
+INFO = GAUGES | {"authenticated", "closed", "staged_up_bytes", "staged_down_bytes"}
+HEADER = re.compile(r"(WARN|ERROR|INFO) node=([0-9]{1,10}) protocol=([a-z_]{1,16}) window_s=([0-9]{1,6}) (.+)")
+
+def summary(line, counts, nodes):
+    # Samples duplicate the summary. Never parse arbitrary diagnostics into metrics.
+    if line.startswith(("DEBUG node=", "ACCESS node=")):
+        return True
+    m = HEADER.fullmatch(line)
+    if not m or m[3] not in PROTOCOLS or int(m[2]) > 4294967295:
+        return False
+    level, node, proto, seconds, body = m.groups()
+    allowed = INFO if level == "INFO" else EVENTS
+    fields = {}
+    for field in body.split():
+        name, _, value = field.partition("=")
+        if name not in allowed or name in fields or not re.fullmatch(r"[0-9]{1,20}", value):
+            return False
+        fields[name] = int(value)
+    if not fields:
+        return False
+    data = nodes.setdefault(node + "/" + proto, {})
+    # Active sessions and users are gauges. Counts and staged bytes are deltas.
+    if level == "INFO":
+        data["info_window_s"] = data.get("info_window_s", 0) + int(seconds)
+    for name, value in fields.items():
+        data[name] = value if name in GAUGES else data.get(name, 0) + value
+        if name in EVENTS:
+            counts[name] += value
+    return True
+
+def errors(start, end, nodes=None):
+    if nodes is None:
+        nodes = {}
     # Journal timestamps are inclusive. Move the upper bound to the end of the preceding second.
     if end <= start:
         return {"clock_adjustment": 1}
     lines = command(["journalctl", "-q", "--no-pager", "-u", UNIT, "-o", "cat", "-n", "2001",
                      "--since=@" + str(start), "--until=@" + str(end-1) + ".999999"]).splitlines()
-    counts = dict(collections.Counter(classify(x) for x in lines[-2000:]))
+    counts = collections.Counter()
+    for line in lines[-2000:]:
+        if not summary(line, counts, nodes):
+            counts[classify(line)] += 1
     if len(lines) > 2000:
         counts["truncated"] = 1
     return counts
@@ -141,7 +181,10 @@ def sample(start, previous):
     except OSError:
         row["pending"] = None
     try:
-        row["events"] = errors(start, end)
+        nodes = {}
+        row["events"] = errors(start, end, nodes)
+        if nodes:
+            row["node_metrics"] = nodes
     except (OSError, subprocess.TimeoutExpired):
         row["events"] = None
     return row, end, previous

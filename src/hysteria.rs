@@ -247,7 +247,7 @@ impl Server {
                         incoming.ignore();
                         continue;
                     }else{addr.ip()};
-                    clients.spawn(accept(incoming,source,rx.clone(),ledger.clone()));
+                    clients.spawn(rx.borrow().stats.clone().observe(accept(incoming,source,rx.clone(),ledger.clone())));
                 }
             }
         }
@@ -308,6 +308,7 @@ async fn accept(
         Ok::<_, anyhow::Error>((conn, h3, user, session))
     })
     .await??;
+    ep.stats.event(crate::logging::Event::Authenticated);
     let active = ep.active.clone();
     drop(ep);
     let ep = active;
@@ -331,7 +332,7 @@ async fn accept(
             _=jobs.join_next(),if !jobs.is_empty()=>{}
             pair=connection.accept_bi()=>{
                 let (send,recv)=pair?;
-                jobs.spawn(tcp(send,recv,ep.clone(),user.clone(),session.clone()));
+                jobs.spawn(ep.stats.clone().observe(tcp(send,recv,ep.clone(),user.clone(),session.clone())));
             }
         }
     }
@@ -454,7 +455,7 @@ async fn udp(
                 peers.insert(key.clone(),tx);
                 let (conn,ep,user,session)=(conn.clone(),ep.clone(),user.clone(),session.clone());
                 workers.spawn(async move{
-                    let _=udp_peer(&key,conn,ep,user,session,rx).await;
+                    let _=ep.stats.clone().observe(udp_peer(&key,conn,ep,user,session,rx)).await;
                     key
                 });
             }

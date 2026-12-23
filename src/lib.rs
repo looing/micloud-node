@@ -7,6 +7,7 @@ pub mod forward;
 mod hysteria;
 mod inbound;
 mod inspect;
+pub mod logging;
 pub mod machine;
 mod mieru;
 mod mux;

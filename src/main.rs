@@ -32,6 +32,7 @@ async fn main() -> Result<()> {
         }
         _ => anyhow::bail!("usage: micloud-node [--version | --check]"),
     };
+    let logs = micloud_node::logging::Settings::from_env()?;
     let var = |k| env::var(k).with_context(|| format!("missing {k}"));
     let api = match env::var("MICLOUD_MACHINE_API") {
         Ok(value) => value.parse()?,
@@ -136,6 +137,7 @@ async fn main() -> Result<()> {
         println!("configuration valid (check only, no listeners, monitoring or billing)");
         return Ok(());
     }
+    let _logging = logs.start(runtime.ledger.clone())?;
     let spool = PathBuf::from(env::var("MICLOUD_STATE").unwrap_or_else(|_| "micloud-state".into()));
     let (tx, mut events) = mpsc::channel(1);
     let monitor = machine.clone();
@@ -150,7 +152,7 @@ async fn main() -> Result<()> {
                 tokio::select! {_=sleep(Duration::from_secs(30))=>false,_=&mut done=>true};
             let ids = rx.borrow().clone();
             if let Err(err) = ledger.flush(&gateway, &ids, &spool).await {
-                eprintln!("billing: {err}")
+                eprintln!("billing: {}", micloud_node::logging::reason(&err))
             }
             if stopped {
                 break;

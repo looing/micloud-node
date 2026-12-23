@@ -22,11 +22,23 @@ use tokio::{
 const HANDSHAKE: Duration = Duration::from_secs(12);
 
 pub async fn serve(
-    mut socket: TcpStream,
+    socket: TcpStream,
     mut changes: watch::Receiver<Arc<Endpoint>>,
     ledger: Ledger,
 ) -> Result<()> {
     let ep = changes.borrow_and_update().clone();
+    ep.stats
+        .clone()
+        .observe(serve_socket(socket, changes, ledger, ep))
+        .await
+}
+
+async fn serve_socket(
+    mut socket: TcpStream,
+    mut changes: watch::Receiver<Arc<Endpoint>>,
+    ledger: Ledger,
+    ep: Arc<Endpoint>,
+) -> Result<()> {
     // Small protocol replies and the tail of a relay buffer should not wait for
     // another application write while a previous segment is unacknowledged.
     socket.set_nodelay(true)?;
@@ -40,10 +52,14 @@ pub async fn serve(
     })
     .await??;
     let io: BoxTransport = if let Some(reality) = &ep.reality {
-        match timeout(HANDSHAKE, reality.accept(socket, direct.clone(), &ep)).await?? {
+        match timeout(HANDSHAKE, reality.accept(socket, direct.clone(), &ep))
+            .await?
+            .context(crate::logging::Event::Handshake)?
+        {
             crate::reality::Handshake::Accepted(io) => io,
             crate::reality::Handshake::Forward(mut client, mut target) => {
                 // No session or account exists for a request to the configured site.
+                ep.stats.event(crate::logging::Event::RealityForward);
                 let id = ep.id;
                 let settings = ep.config.tls_settings.clone();
                 drop(ep);
@@ -62,7 +78,9 @@ pub async fn serve(
             }
         }
     } else if let Some(ech) = &ep.ech {
-        timeout(HANDSHAKE, ech.accept(socket)).await??
+        timeout(HANDSHAKE, ech.accept(socket))
+            .await?
+            .context(crate::logging::Event::Handshake)?
     } else if !ep.config.flow.is_empty() && ep.encryption.is_none() {
         timeout(
             HANDSHAKE,
@@ -72,9 +90,14 @@ pub async fn serve(
                 direct.clone(),
             ),
         )
-        .await??
+        .await?
+        .context(crate::logging::Event::Handshake)?
     } else if let Some(tls) = &ep.tls {
-        Box::new(timeout(HANDSHAKE, tls.accept(socket)).await??)
+        Box::new(
+            timeout(HANDSHAKE, tls.accept(socket))
+                .await?
+                .context(crate::logging::Event::Handshake)?,
+        )
     } else {
         Box::new(socket)
     };
@@ -88,7 +111,8 @@ pub async fn serve(
         };
         Ok::<_, anyhow::Error>((io, ip))
     })
-    .await??;
+    .await?
+    .context(crate::logging::Event::Handshake)?;
     if let Some(hub) = ep.xhttp.clone() {
         drop(ep);
         return hub.serve(io, ip, changes, ledger).await;
@@ -134,6 +158,7 @@ pub(crate) async fn serve_inner(
     drop(ep);
     let ep = active;
     let session = Arc::new(ledger.open(ep.id, &user, ip)?);
+    ep.stats.event(crate::logging::Event::Authenticated);
     let activity = session.clone();
     let process = async {
         if let Some(request) = mieru {
@@ -368,7 +393,7 @@ async fn anytls_streams(
             result=mux.0.accept_stream()=>{
                 let mut stream=anytls::StreamIo::new(result?);
                 let (ep,user,session)=(ep.clone(),user.clone(),session.clone());
-                jobs.spawn(async move {
+                jobs.spawn(ep.stats.clone().observe(async move {
                     let (host,port)=timeout(HANDSHAKE,socks_destination(&mut stream)).await??;
                     if matches!(host.as_str(),crate::mux::UOT | crate::mux::LEGACY){
                         stream.handshake_success().await?;
@@ -379,7 +404,7 @@ async fn anytls_streams(
                         Ok(remote)=>{stream.handshake_success().await?;relay(stream,remote,&session).await}
                         Err(err)=>{stream.handshake_failure("unavailable").await?;Err(err)}
                     }
-                });
+                }));
             }
             _=jobs.join_next(),if !jobs.is_empty()=>{}
         }

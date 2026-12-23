@@ -47,6 +47,20 @@ struct Report {
 }
 
 impl Ledger {
+    pub(crate) fn activity(&self, id: u32) -> (u64, usize) {
+        let state = self.0.lock().unwrap();
+        let Some(users) = state.online.get(&id) else {
+            return (0, 0);
+        };
+        (
+            users
+                .values()
+                .flat_map(|ips| ips.values())
+                .map(|n| u64::from(*n))
+                .sum(),
+            users.len(),
+        )
+    }
     pub fn open(&self, node: u32, user: &User, ip: IpAddr) -> Result<Session> {
         let mut s = self.0.lock().unwrap();
         let ip = ip.to_canonical();
@@ -147,6 +161,7 @@ impl Ledger {
                     self.restore(report);
                     return Err(e);
                 }
+                crate::logging::staged(id, report.traffic.values());
                 (report.online, report.alive) = live;
             }
             current.push(report);
@@ -199,13 +214,13 @@ impl Ledger {
             }
             .await;
             if let Err(err) = load {
-                eprintln!("billing retry {id}: {err}");
+                crate::logging::report_error(None, &err);
                 failed = true;
             }
         }
         for report in current {
             if let Err(err) = machine.report(&report).await {
-                eprintln!("report {}: {err}", report.node_id);
+                crate::logging::report_error(Some(report.node_id), &err);
                 failed = true;
             } else if !report.traffic.is_empty() {
                 fs::remove_file(dir.join(format!("{}.json", report.billing_batch))).await?;

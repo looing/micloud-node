@@ -62,6 +62,7 @@ impl Accounts {
 // Long-lived connections keep their routing configuration and authenticated user,
 // never the full account index from a retired machine snapshot.
 pub(crate) struct Active {
+    pub stats: Arc<crate::logging::Stats>,
     pub network: crate::network::Network,
     pub id: u32,
     pub config: Config,
@@ -227,6 +228,7 @@ impl Endpoint {
         }
         let mut endpoint = Self {
             active: Arc::new(Active {
+                stats: crate::logging::node(id, &c.protocol),
                 network,
                 id,
                 config: c,
@@ -467,13 +469,9 @@ impl Runtime {
                             tokio::select! {
                                 incoming=listener.accept()=>match incoming{
                                     Ok((socket,_))=>{clients.spawn(inbound::serve(socket,rx.clone(),ledger.clone()));}
-                                    Err(_)=>tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+                                    Err(_)=>{rx.borrow().stats.event(crate::logging::Event::Accept);tokio::time::sleep(std::time::Duration::from_millis(200)).await},
                                 },
-                                result=clients.join_next(),if !clients.is_empty()=>{
-                                    #[cfg(feature="interop")]
-                                    if let Some(Ok(Err(err)))=result{eprintln!("interop: {err:#}");}
-                                    #[cfg(not(feature="interop"))] let _=result;
-                                }
+                                _=clients.join_next(),if !clients.is_empty()=>{}
                             }
                         }
                     }),

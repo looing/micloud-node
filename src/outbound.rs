@@ -1,5 +1,5 @@
 use crate::policy::{Action, Protocol, Settings};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     net::{IpAddr, SocketAddr},
     time::Duration,
@@ -67,7 +67,10 @@ async fn dial(
     filter: Option<&[ipnet::IpNet]>,
 ) -> Result<TcpStream> {
     use futures_util::{StreamExt, stream::FuturesUnordered};
-    let addresses = dns.lookup(host, port).await?;
+    let addresses = dns
+        .lookup(host, port)
+        .await
+        .context(crate::logging::Event::Dns)?;
     let mut addresses = addresses
         .into_iter()
         .filter(|a| filter.is_none_or(|allow| permitted(a.ip(), allow)))
@@ -102,7 +105,10 @@ async fn dial(
             _=tokio::time::sleep_until(next),if addresses.peek().is_some()=>{}
         }
     }
-    bail!("connection failed: {:?}", last)
+    match last {
+        Some(err) => Err(err.context(crate::logging::Event::Connect)),
+        None => bail!("private destination"),
+    }
 }
 
 pub async fn tcp(
@@ -153,7 +159,8 @@ pub(crate) async fn connect(
             }
         }
     })
-    .await?
+    .await
+    .context(crate::logging::Event::ConnectTimeout)?
 }
 
 async fn socks(s: &Settings, host: &str, port: u16) -> Result<TcpStream> {

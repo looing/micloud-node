@@ -6,7 +6,7 @@ use crate::{
     policy::{self, Action, Network, User, blocked},
     runtime::Active,
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::borrow::Cow;
 use std::{sync::Arc, time::Duration};
 use tokio::io::AsyncWriteExt;
@@ -368,7 +368,10 @@ impl Datagrams {
             ensure!(!matches!(action, Action::Reject), "denied");
             if self.route.as_ref() != Some(action) {
                 let addresses =
-                    tokio::time::timeout(Duration::from_secs(8), dns.lookup(host, port)).await??;
+                    tokio::time::timeout(Duration::from_secs(8), dns.lookup(host, port))
+                        .await
+                        .context(crate::logging::Event::Dns)?
+                        .context(crate::logging::Event::Dns)?;
                 let mut socket = None;
                 for address in addresses.into_iter().take(32) {
                     if let Ok(s) = outbound::udp(action, address, &ep.config.private_targets).await

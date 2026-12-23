@@ -236,6 +236,7 @@ fn fixture() -> Result<(
     let network = Network(watch::channel(Arc::new(Policy::parse(br#"{"sniff":true}"#, false)?)).1);
     Ok((
         crate::runtime::Active {
+            stats: crate::logging::node(1, &config.protocol),
             id: 1,
             network,
             config,
