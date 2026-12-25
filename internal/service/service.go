@@ -1523,7 +1523,8 @@ func validateRealityRequirements(spec *model.NodeSpec, _ string) error {
 	if serverName == "" && dest == "" {
 		return fmt.Errorf("reality tls requires tls_settings.server_name or tls_settings.dest")
 	}
-	return nil
+	_, _, err := spec.RealityTarget()
+	return err
 }
 
 func cfgKernelType(cfg *config.Config) string {

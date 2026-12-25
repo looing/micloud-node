@@ -10,7 +10,7 @@ prepare:
 	$(PYTHON) tools/prepare.py
 
 integration:
-	go test -race -count=1 -timeout 300s -tags "integration with_quic with_utls" -run '^TestLocal(Continuity|WeakLink|Load|Reload|PanelRecovery|ReportRecovery|Churn|Accounting|Protocols|FinalReport|UDP|Relay|ConcurrentSync|Rate)$$' ./internal/service
+	go test -race -count=1 -timeout 300s -tags "integration with_quic with_utls" -run '^TestLocal(Continuity|WeakLink|Load|Reload|PanelRecovery|ReportRecovery|Churn|Accounting|Protocols|VMessWS|FinalReport|UDP|Relay|ConcurrentSync|Rate)$$' ./internal/service
 
 # Build for current platform
 build:

@@ -4,7 +4,9 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/looing/micloud-node/internal/config"
@@ -800,15 +802,11 @@ func buildRealitySettings(nc *model.NodeSpec) M {
 		}
 	}
 
-	if dest, ok := nc.TLSSettings["dest"]; ok {
-		destStr := fmt.Sprintf("%v", dest)
-		reality["dest"] = destStr
+	if host, port, err := nc.RealityTarget(); err == nil {
+		reality["dest"] = net.JoinHostPort(host, strconv.Itoa(port))
 	}
 	if sn, ok := nc.TLSSettings["server_name"]; ok {
 		reality["serverNames"] = []string{fmt.Sprintf("%v", sn)}
-		if _, exists := reality["dest"]; !exists {
-			reality["dest"] = fmt.Sprintf("%v:443", sn)
-		}
 	}
 
 	return reality

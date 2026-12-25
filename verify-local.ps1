@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All','Continuity','WeakLink','Load','Reload','PanelRecovery','ReportRecovery','Churn','Accounting','Rate','Protocols','FinalReport','UDP','Relay','ConcurrentSync','Soak','Regression','Bench','BuildLinux','BuildWindows')]
+    [ValidateSet('All','Continuity','WeakLink','Load','Reload','PanelRecovery','ReportRecovery','Churn','Accounting','Rate','Protocols','VMessWS','FinalReport','UDP','Relay','ConcurrentSync','Soak','Regression','Bench','BuildLinux','BuildWindows')]
     [string]$Stage = 'All',
     [ValidateRange(1,100)][int]$Count = 1,
     [ValidateRange(1,720)][int]$Minutes = 120,
@@ -72,7 +72,7 @@ try {
     if ($Stage -eq 'Bench') {
         Invoke-NodeCheck test -run '^$' -bench '^Benchmark(Process|UpdateBuckets|UserHash)$' -benchtime=300ms "-count=$Count" ./internal/tracker ./internal/limiter ./internal/service
     } elseif ($Stage -ne 'Regression') {
-        $pattern = if ($Stage -eq 'All') { '^TestLocal(Continuity|WeakLink|Load|Reload|PanelRecovery|ReportRecovery|Churn|Accounting|Protocols|FinalReport|UDP|Relay|ConcurrentSync|Rate)$' } else { '^TestLocal' + $Stage + '$' }
+        $pattern = if ($Stage -eq 'All') { '^TestLocal(Continuity|WeakLink|Load|Reload|PanelRecovery|ReportRecovery|Churn|Accounting|Protocols|VMessWS|FinalReport|UDP|Relay|ConcurrentSync|Rate)$' } else { '^TestLocal' + $Stage + '$' }
         $timeout = 150 * $Count
         $extra = @()
         if ($Stage -eq 'Soak') {
@@ -94,7 +94,7 @@ try {
                 if ($trace -or $_ -match '^--- |^\s+--- |^ok\s|_test.go:\d+:|^PASS$|^FAIL|^panic|WARNING: DATA RACE|^# |\.go:\d+:') { Write-Host $_; $_ }
             }
         if ($LASTEXITCODE -ne 0) { throw "Integration tests failed (exit $LASTEXITCODE)" }
-        $expected = if ($Stage -eq 'All') { 14 } else { 1 }
+        $expected = if ($Stage -eq 'All') { 15 } else { 1 }
         if (@($output -match '^--- PASS: TestLocal').Count -ne ($expected * $Count)) { throw 'Missing test results' }
         if ($Stage -eq 'Soak' -and @($output -match 'verified frames, .*temporary users').Count -ne ($instances * $Count)) { throw 'Missing soak results' }
     }

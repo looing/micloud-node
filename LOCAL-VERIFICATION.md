@@ -1,6 +1,21 @@
-﻿# 米白云 Xboard-Node 本地验证报告
+# 米白云 Xboard-Node 本地验证报告
 
-> 2026-12-16 更新。当前脚本的 All 已扩展到 12 组，新增计费、协议、UDP、并发认证与关停上报测试。请先看[第二批报告](ACCOUNTING-VERIFICATION.md)。以下为第一批历史数据。
+> 当前脚本的 All 包含 15 组集成测试。计费、协议、UDP、并发认证与关停上报见[第二批报告](ACCOUNTING-VERIFICATION.md)。
+
+## VMess + WebSocket 回环验证
+
+在仓库根目录运行 `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\verify-local.ps1 -Stage VMessWS`。Linux 和 macOS 可按仓库说明准备内核后运行以下命令。
+
+```bash
+go test -race -v -count=1 -timeout 300s -tags "integration with_quic with_utls" -run '^TestLocal(VMessWS|Protocols)$' ./internal/service
+```
+
+- `VMessWS` 在临时回环端口启动项目的 Xray 和 sing-box，使用虚拟账号验证明文 WS 根路径、HTTP 升级和拒绝、控制帧、用户认证、并行连接、双向数据、连接关闭与重连。另查项目内核的用户增删和流量计数。目标端独立记录连接，HTTP 101 只说明 WS 升级成功。
+- `Protocols` 还会在两个项目内核上验证自签测试证书、TLS 下的 `/echo` 和上下行字节数。该项不启动外部程序。`make integration` 与 `-Stage All` 都包含这两组。
+- 如需对比独立上游程序，先将环境变量 `MICLOUD_TEST_SINGBOX`、`MICLOUD_TEST_XRAY` 分别设为已核验的官方可执行文件的绝对路径。已验证 sing-box 1.14.11 与 Xray 26.12.22。两项都未设置时仅测项目内核。只设一项或文件无效时对照测试会失败。
+- 启用上游对照后，两个外部服务端运行同样的明文 WS 用例。两个外部客户端分别连接四个服务端，合计八种组合。临时配置只使用本机回环和指定回显端口。测试结束后关闭所启动的进程。各内核对 Host 的处理按各自上游断言，回收耗时仅作记录。
+
+## 第一批历史数据
 
 2026-12-15 · 对照版本 cc9c274 · Windows amd64 · Go 1.27.0 · GCC 16.2.0
 
@@ -23,7 +38,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\verify-local.ps1
 $LASTEXITCODE
 ```
 
-期望退出码为 0，看到七组 TestLocal 测试各两次 PASS，最后显示 internal/service 的 ok。All 先跑一次普通测试和一次 internal 竞态检测，再重复集成测试。单项失败即停止。git diff 不含未跟踪的新文件，请结合 git status 查看新增脚本和用例。仓库使用 Windows 换行时可能显示 LF/CRLF 提示。
+期望退出码为 0，看到 15 组 TestLocal 测试各两次 PASS，最后显示 internal/service 的 ok。All 先跑一次普通测试和一次 internal 竞态检测，再重复集成测试。单项失败即停止。git diff 不含未跟踪的新文件，请结合 git status 查看新增脚本和用例。仓库使用 Windows 换行时可能显示 LF/CRLF 提示。
 
 ```powershell
 # 单测重载，或将 Reload 换成下表中其他阶段名

@@ -1191,3 +1191,19 @@ func TestExtractECHInbound(t *testing.T) {
 		})
 	}
 }
+
+func TestRealityTargetAndSNI(t *testing.T) {
+	for dest, want := range map[string]string{"": "www.example.com", "[::1]:8443": "::1"} {
+		settings := map[string]any{"server_name": "www.example.com", "server_port": float64(8443)}
+		if dest != "" {
+			settings["dest"] = dest
+			settings["server_port"] = float64(443)
+		}
+		in := buildInbound(&model.NodeSpec{Protocol: "vless", Network: "tcp", ServerPort: 2345, TLS: 2, TLSSettings: settings}, testUsers, kernel.TLSCert{})
+		cfg := in["tls"].(M)
+		handshake := cfg["reality"].(M)["handshake"].(M)
+		if handshake["server"] != want || handshake["server_port"] != 8443 || cfg["server_name"] != "www.example.com" || in["listen_port"] != 2345 {
+			t.Fatalf("unexpected handshake %v", cfg)
+		}
+	}
+}

@@ -77,6 +77,15 @@ func withLocalNode(t *testing.T, protocol string, cert kernel.TLSCert, respond f
 				nc.Version = 2
 				nc.Network = "udp"
 			}
+			if protocol == "vmess-ws" || protocol == "vmess-wss" {
+				nc.Protocol = "vmess"
+				nc.Network = "ws"
+				path := "/"
+				if protocol == "vmess-wss" {
+					path = "/echo"
+				}
+				nc.NetworkSettings = map[string]any{"path": path, "headers": map[string]any{"Host": wsTestHost}}
+			}
 			if protocol == "vless-ws" {
 				nc.Protocol = "vless"
 				nc.Network = "ws"

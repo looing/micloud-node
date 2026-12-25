@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -65,8 +66,12 @@ func dialProtocol(t *testing.T, protocol, addr string, port int, uuid string, tc
 		}
 		c = secure
 	}
-	if protocol == "vless-ws" {
-		cfg, err := websocket.NewConfig("wss://"+addr+"/echo", "https://localhost")
+	if protocol == "vless-ws" || protocol == "vmess-wss" {
+		host := addr
+		if protocol == "vmess-wss" {
+			host = wsTestHost
+		}
+		cfg, err := websocket.NewConfig("wss://"+host+"/echo", "https://localhost")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -76,7 +81,7 @@ func dialProtocol(t *testing.T, protocol, addr string, port int, uuid string, tc
 		}
 		ws.PayloadType = websocket.BinaryFrame
 		c = ws
-		protocol = "vless"
+		protocol, _, _ = strings.Cut(protocol, "-")
 	}
 	return protocolStream(t, c, protocol, port, uuid)
 }
@@ -128,11 +133,11 @@ func TestLocalProtocols(t *testing.T) {
 			}
 		}
 	}
-	for _, proto := range []string{"vless", "vless-ws", "trojan", "vmess", "shadowsocks"} {
+	for _, proto := range []string{"vless", "vless-ws", "trojan", "vmess", "vmess-wss", "shadowsocks"} {
 		t.Run(proto, func(t *testing.T) {
 			var cert kernel.TLSCert
 			var tc *tls.Config
-			if proto == "trojan" || proto == "vless" || proto == "vless-ws" {
+			if proto == "trojan" || proto == "vless" || proto == "vless-ws" || proto == "vmess-wss" {
 				cert, tc = localTLS(t)
 			}
 			withLocalNode(t, proto, cert, respond, func(t *testing.T, s *Service, addr string, port int) {

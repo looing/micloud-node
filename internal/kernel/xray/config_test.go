@@ -905,3 +905,18 @@ func TestExtractECHServerKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestRealityTargetAndSNI(t *testing.T) {
+	for dest, want := range map[string]string{"": "www.example.com:8443", "[::1]:8443": "[::1]:8443"} {
+		settings := map[string]any{"server_name": "www.example.com", "server_port": float64(8443)}
+		if dest != "" {
+			settings["dest"] = dest
+			settings["server_port"] = float64(443)
+		}
+		in := buildInbound(&model.NodeSpec{Protocol: "vless", Network: "tcp", ServerPort: 2345, TLS: 2, TLSSettings: settings}, testUsers, kernel.TLSCert{})
+		target := in["streamSettings"].(M)["realitySettings"].(M)
+		if target["dest"] != want || target["serverNames"].([]string)[0] != "www.example.com" || in["port"] != 2345 {
+			t.Fatalf("unexpected destination %v", target)
+		}
+	}
+}

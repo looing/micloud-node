@@ -1045,9 +1045,7 @@ func buildRealityConfig(nc *model.NodeSpec) M {
 	var settings struct {
 		PrivateKey string `mapstructure:"private_key"`
 		ShortID    any    `mapstructure:"short_id"`
-		Dest       string `mapstructure:"dest"`
 		ServerName string `mapstructure:"server_name"`
-		ServerPort int    `mapstructure:"server_port"`
 	}
 
 	decoderConfig := &mapstructure.DecoderConfig{
@@ -1075,22 +1073,8 @@ func buildRealityConfig(nc *model.NodeSpec) M {
 		reality["short_id"] = v
 	}
 
-	dest := settings.Dest
-	if dest == "" {
-		dest = settings.ServerName
-	}
-
-	if dest != "" {
-		handshake := M{"server": dest, "server_port": 443}
-		if parts := strings.SplitN(dest, ":", 2); len(parts) == 2 {
-			handshake["server"] = parts[0]
-			if p, err := strconv.Atoi(parts[1]); err == nil {
-				handshake["server_port"] = p
-			}
-		} else if settings.ServerPort > 0 {
-			handshake["server_port"] = settings.ServerPort
-		}
-		reality["handshake"] = handshake
+	if host, port, err := nc.RealityTarget(); err == nil {
+		reality["handshake"] = M{"server": host, "server_port": port}
 	}
 
 	if settings.ServerName != "" {
