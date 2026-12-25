@@ -1,0 +1,73 @@
+--- a/app/proxyman/inbound/inbound.go
++++ b/app/proxyman/inbound/inbound.go
+@@ -177,3 +177,24 @@
+ 
+ 	return NewAlwaysOnInboundHandler(ctx, tag, receiverSettings, config.ProxySettings, pm, sm, dispatcher, create)
+ }
++
++// RetireHandler stops accepting connections without cancelling live streams.
++// AlwaysOnInboundHandler.Close remains registered on the instance context.
++func (m *Manager) RetireHandler(tag string) error {
++	m.access.Lock()
++	defer m.access.Unlock()
++	h, ok := m.taggedHandlers[tag]
++	if !ok {
++		return common.ErrNoClue
++	}
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	var errs []error
++	for _, w := range h.workers {
++		if w.closeListener != nil {
++			errs = append(errs, w.closeListener())
++		}
++	}
++	delete(m.taggedHandlers, tag)
++	return errors.Combine(errs...)
++}
+--- a/transport/internet/raw/hub.go
++++ b/transport/internet/raw/hub.go
+@@ -16,15 +16,17 @@
+ 
+ // Listener is an internet.Listener that listens for TCP connections.
+ type Listener struct {
+-	ctx            context.Context
+-	cancel         context.CancelFunc
+-	listener       net.Listener
+-	tlsConfig      *gotls.Config
+-	realityConfig  *goreality.Config
+-	authConfig     internet.ConnectionAuthenticator
+-	config         *Config
+-	addConn        internet.ConnHandler
+-	socketSettings *internet.SocketConfig
++	// Accepted streams drain until the inbound worker itself is cancelled.
++	connectionContext context.Context
++	ctx               context.Context
++	cancel            context.CancelFunc
++	listener          net.Listener
++	tlsConfig         *gotls.Config
++	realityConfig     *goreality.Config
++	authConfig        internet.ConnectionAuthenticator
++	config            *Config
++	addConn           internet.ConnHandler
++	socketSettings    *internet.SocketConfig
+ }
+ 
+ // ListenTCP creates a new Listener based on configurations.
+@@ -76,6 +78,7 @@
+ 	if port != 0 {
+ 		l.socketSettings = streamSettings.SocketSettings
+ 	}
++	l.connectionContext = ctx
+ 	l.ctx, l.cancel = context.WithCancel(ctx)
+ 	go l.keepAccepting()
+ 	return l, nil
+@@ -105,7 +108,7 @@
+ 	stop := context.AfterFunc(v.ctx, func() { _ = closeRaw() })
+ 	defer stop()
+ 
+-	ctx := internet.CaptureOriginalDestination(v.ctx, conn, v.socketSettings)
++	ctx := internet.CaptureOriginalDestination(v.connectionContext, conn, v.socketSettings)
+ 	if v.tlsConfig != nil {
+ 		conn = tls.Server(conn, v.tlsConfig)
+ 	} else if v.realityConfig != nil {

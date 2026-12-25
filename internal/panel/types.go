@@ -93,6 +93,7 @@ type GroupMatch struct {
 }
 
 type GroupRoute struct {
+	Preset   string         `json:"preset,omitempty"`
 	GroupIDs []int          `json:"groupIds"`
 	AllUsers bool           `json:"allUsers"`
 	Match    GroupMatch     `json:"match"`

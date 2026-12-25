@@ -1,8 +1,11 @@
 package xray
 
 import (
-	"github.com/looing/micloud-node/internal/model"
 	"testing"
+
+	"github.com/looing/micloud-node/internal/config"
+	"github.com/looing/micloud-node/internal/kernel"
+	"github.com/looing/micloud-node/internal/model"
 )
 
 func TestGroupRouteScope(t *testing.T) {
@@ -17,5 +20,30 @@ func TestGroupRouteScope(t *testing.T) {
 	rules := route["rules"].([]M)
 	if len(rules) != 4 || rules[1]["ip"] == nil || rules[0]["outboundTag"] != "panel-route-1" {
 		t.Fatal(cfg)
+	}
+}
+
+func TestSystemExitAfterPrivateBlocks(t *testing.T) {
+	r := model.GroupRoute{Preset: "micloud-warp-v1", AllUsers: true, Action: "route", Protocol: "direct", Settings: M{"bind_interface": "CloudflareWARP"}, Match: model.GroupMatch{IPCIDR: []string{"0.0.0.0/0", "::/0"}}}
+	n := &model.NodeSpec{Protocol: "vless", Network: "tcp", ListenIP: "127.0.0.1", ServerPort: 12345, GroupRoutes: []model.GroupRoute{r}}
+	if err := n.ValidateGroupRoutes(nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg := buildConfig(config.KernelConfig{}, n, nil, kernel.TLSCert{})
+	var out M
+	for _, o := range cfg["outbounds"].([]M) {
+		if o["tag"] == "panel-route-0" {
+			out = o
+		}
+	}
+	route := cfg["routing"].(M)
+	rules := route["rules"].([]M)
+	if out["streamSettings"].(M)["sockopt"].(M)["interface"] != "CloudflareWARP" || len(rules) < 2 || rules[0]["outboundTag"] != "block" ||
+		rules[len(rules)-1]["network"] != "tcp,udp" || rules[len(rules)-1]["outboundTag"] != "panel-route-0" {
+		t.Fatal(out, route)
+	}
+	n.GroupRoutes[0].Settings = M{"bind_interface": "bad name"}
+	if n.ValidateGroupRoutes(nil) == nil {
+		t.Fatal("accepted invalid interface")
 	}
 }

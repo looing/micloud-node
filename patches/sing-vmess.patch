@@ -1,0 +1,89 @@
+--- a/service.go
++++ b/service.go
+@@ -13,6 +13,7 @@
+ 	"io"
+ 	"math"
+ 	"net"
++	"sync"
+ 	"time"
+ 	"unsafe"
+ 
+@@ -43,6 +44,7 @@
+ )
+ 
+ type Service[U comparable] struct {
++	usersMu              sync.RWMutex
+ 	userKey              map[U][16]byte
+ 	userIdCipher         map[U]cipher.Block
+ 	replayFilter         replay.Filter
+@@ -103,6 +105,8 @@
+ 			userAlterIds[user] = alterIds
+ 		}
+ 	}
++	s.usersMu.Lock()
++	defer s.usersMu.Unlock()
+ 	s.userKey = userKeyMap
+ 	s.userIdCipher = userIdCipherMap
+ 	s.alterIds = userAlterIds
+@@ -136,7 +140,9 @@
+ 			return
+ 		case <-s.alterIdUpdateTask.C:
+ 		}
++		s.usersMu.Lock()
+ 		s.generateLegacyKeys()
++		s.usersMu.Unlock()
+ 	}
+ }
+ 
+@@ -169,10 +175,14 @@
+ }
+ 
+ func (s *Service[U]) NewConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
++	// Published maps are immutable. Never hold a lock across network I/O.
++	s.usersMu.RLock()
++	snapshotUserKey, snapshotUserIdCipher, snapshotAlterIdMap, snapshotAlterIds := s.userKey, s.userIdCipher, s.alterIdMap, s.alterIds
++	s.usersMu.RUnlock()
+ 	const headerLenBufferLen = 2 + CipherOverhead
+ 	const aeadMinHeaderLen = 16 + headerLenBufferLen + 8 + CipherOverhead + 42
+ 	minHeaderLen := aeadMinHeaderLen
+-	if len(s.alterIds) > 0 {
++	if len(snapshotAlterIds) > 0 {
+ 		minHeaderLen = 16 + 38
+ 	}
+ 
+@@ -198,7 +208,7 @@
+ 	var decodedId [16]byte
+ 	var user U
+ 	var found bool
+-	for currUser, userIdBlock := range s.userIdCipher {
++	for currUser, userIdBlock := range snapshotUserIdCipher {
+ 		userIdBlock.Decrypt(decodedId[:], authId)
+ 		timestamp := int64(binary.BigEndian.Uint64(decodedId[:]))
+ 		checksum := binary.BigEndian.Uint32(decodedId[12:])
+@@ -220,7 +230,7 @@
+ 	var legacyTimestamp uint64
+ 	if !found {
+ 		copy(decodedId[:], authId)
+-		if currUser, loaded := s.alterIdMap[decodedId]; loaded {
++		if currUser, loaded := snapshotAlterIdMap[decodedId]; loaded {
+ 			found = true
+ 			legacyProtocol = true
+ 			user = currUser.User
+@@ -232,7 +242,7 @@
+ 	}
+ 
+ 	ctx = auth.ContextWithUser(ctx, user)
+-	cmdKey := s.userKey[user]
++	cmdKey := snapshotUserKey[user]
+ 	var headerReader io.Reader
+ 	var headerBuffer []byte
+ 
+@@ -247,7 +257,7 @@
+ 		common.Must(binary.Write(timeHash, binary.BigEndian, legacyTimestamp))
+ 		common.Must(binary.Write(timeHash, binary.BigEndian, legacyTimestamp))
+ 		common.Must(binary.Write(timeHash, binary.BigEndian, legacyTimestamp))
+-		userKey := s.userKey[user]
++		userKey := snapshotUserKey[user]
+ 		headerReader = NewStreamReader(reader, userKey[:], timeHash.Sum(nil))
+ 		headerBuffer = make([]byte, 38)
+ 		_, err = io.ReadFull(headerReader, headerBuffer)

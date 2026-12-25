@@ -2,6 +2,7 @@ package singbox
 
 import (
 	"context"
+	"github.com/sagernet/sing-tun"
 	"io"
 	"net"
 	"sync"
@@ -488,6 +489,31 @@ func (w *rateWait) wait(ctx context.Context, lim *rate.Limiter, n int) error {
 	// A single ReserveN covers both the non-blocking check and the wait
 	// reservation, avoiding a second time.Now() and a second limiter lock.
 	resv := lim.ReserveN(time.Now(), n)
+	if !resv.OK() {
+		// A zero-copy callback may report a batch larger than Burst. A
+		// rejected reservation has an infinite delay. Charge bounded parts.
+		for n > 0 {
+			size := min(n, lim.Burst())
+			if size <= 0 {
+				return context.Canceled
+			}
+			next := lim.ReserveN(time.Now(), size)
+			if !next.OK() {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				continue
+			}
+			if err := w.await(ctx, next); err != nil {
+				return err
+			}
+			n -= size
+		}
+		return nil
+	}
+	return w.await(ctx, resv)
+}
+func (w *rateWait) await(ctx context.Context, resv *rate.Reservation) error {
 	delay := resv.Delay()
 	if delay <= 0 {
 		return nil
@@ -519,10 +545,6 @@ type RateLimitedWriter struct {
 
 // Write implements io.Writer with rate limiting.
 func (w *RateLimitedWriter) Write(b []byte) (int, error) {
-	// Truncate to burst size
-	if burst := w.limiter.Burst(); len(b) > burst {
-		b = b[:burst]
-	}
 	if err := w.wait.wait(w.ctx, w.limiter, len(b)); err != nil {
 		return 0, err
 	}
@@ -593,9 +615,6 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 func (c *trackedConn) Write(b []byte) (int, error) {
 	// Apply rate limiting before write
 	if c.limiter != nil {
-		if burst := c.limiter.Burst(); len(b) > burst {
-			b = b[:burst]
-		}
 		if err := c.writeWait.wait(c.ctx, c.limiter, len(b)); err != nil {
 			return 0, err
 		}
@@ -740,3 +759,9 @@ func (c *trackedPacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc)
 func (c *trackedPacketConn) Upstream() any           { return c.PacketConn }
 func (c *trackedPacketConn) ReaderReplaceable() bool { return false }
 func (c *trackedPacketConn) WriterReplaceable() bool { return false }
+
+// Node only accepts proxy inbounds. Forwarded TUN IP flows have no
+// authenticated panel user. TCP and UDP use the connection hooks above.
+func (*ConnTracker) RoutedFlow(context.Context, adapter.InboundContext, adapter.Rule, adapter.Outbound) tun.FlowTracker {
+	return nil
+}

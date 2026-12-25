@@ -2,7 +2,15 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME) -X main.commit=$(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 
-.PHONY: build clean test install build-linux build-linux-arm64 build-all
+.PHONY: build clean test install build-linux build-linux-arm64 build-all prepare integration
+
+PYTHON ?= python3
+build build-linux build-linux-arm64 test integration: prepare
+prepare:
+	$(PYTHON) tools/prepare.py
+
+integration:
+	go test -race -count=1 -timeout 300s -tags "integration with_quic with_utls" -run '^TestLocal(Continuity|WeakLink|Load|Reload|PanelRecovery|ReportRecovery|Churn|Accounting|Protocols|FinalReport|UDP|Relay|ConcurrentSync|Rate)$$' ./internal/service
 
 # Build for current platform
 build:

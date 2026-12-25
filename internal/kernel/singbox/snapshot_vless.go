@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/looing/micloud-node/internal/kernel/singbox/mieru"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
@@ -26,7 +27,10 @@ import (
 func nodeContext(ctx context.Context) context.Context {
 	registry := include.InboundRegistry()
 	inbound.Register(registry, C.TypeVLESS, newSnapshotVLESS)
-	return box.Context(ctx, registry, include.OutboundRegistry(), include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry())
+	mieru.RegisterInbound(registry)
+	out := include.OutboundRegistry()
+	mieru.RegisterOutbound(out)
+	return box.Context(ctx, managedRegistry{registry}, out, include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry(), include.CertificateProviderRegistry())
 }
 
 // The pinned VLESS updater changes both the authentication maps and an indexed
@@ -91,10 +95,11 @@ func (h *snapshotVLESS) UpdateUsers(users []option.VLESSUser) error {
 	return nil
 }
 
-func (h *snapshotVLESS) Start(stage adapter.StartStage) error {
+func (h *snapshotVLESS) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	scope.Add(h.Close)
 	if h.tls != nil {
 		if err := h.tls.Start(); err != nil {
 			return err
@@ -131,7 +136,7 @@ func (h *snapshotVLESS) serveError(err error) {
 
 func (h *snapshotVLESS) Close() error { return common.Close(h.listener, h.transport, h.tls) }
 
-func (h *snapshotVLESS) NewConnectionEx(ctx context.Context, c net.Conn, m adapter.InboundContext, closeFn N.CloseHandlerFunc) {
+func (h *snapshotVLESS) NewConnection(ctx context.Context, c net.Conn, m adapter.InboundContext, closeFn N.CloseHandlerFunc) {
 	if h.transport == nil && h.tls != nil {
 		secure, err := tls.ServerHandshake(ctx, c, h.tls)
 		if err != nil {
@@ -140,12 +145,12 @@ func (h *snapshotVLESS) NewConnectionEx(ctx context.Context, c net.Conn, m adapt
 		}
 		c = secure
 	}
-	h.active.Load().NewConnectionEx(ctx, c, m, closeFn)
+	h.active.Load().NewConnection(ctx, c, m, closeFn)
 }
 
 type transportHandler struct{ in *snapshotVLESS }
 
 func (h transportHandler) NewConnectionEx(ctx context.Context, c net.Conn, src, dst metadata.Socksaddr, done N.CloseHandlerFunc) {
 	m := adapter.InboundContext{Source: src, Destination: dst, InboundDetour: h.in.listener.ListenOptions().Detour}
-	h.in.NewConnectionEx(ctx, c, m, done)
+	h.in.NewConnection(ctx, c, m, done)
 }

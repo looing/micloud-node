@@ -25,8 +25,29 @@ func (n *NodeSpec) ValidateGroupRoutes(tags []string) error {
 			return fmt.Errorf("reserved route tag %q", tag)
 		}
 	}
+	seen := make(map[string]bool)
 	for i, r := range n.GroupRoutes {
+		if r.Preset != "" {
+			if seen[r.Preset] {
+				return fmt.Errorf("duplicate preset %q", r.Preset)
+			}
+			seen[r.Preset] = true
+		}
 		m := r.Match
+		switch r.Preset {
+		case "":
+		case "micloud-warp-v1":
+			if !IsDefaultExit(r) {
+				return fmt.Errorf("invalid WARP route %d", i)
+			}
+		case "micloud-ai-v1":
+			if r.Action != "reject" || r.AllUsers || len(r.GroupIDs) == 0 || slices.Min(r.GroupIDs) <= 0 || len(m.DomainSuffix) == 0 ||
+				len(m.Network)+len(m.RuleSets)+len(m.IPCIDR)+len(m.Domain) > 0 || len(r.Settings) > 0 || r.Protocol != "" {
+				return fmt.Errorf("invalid AI scope %d", i)
+			}
+		default:
+			return fmt.Errorf("unsupported route preset %q", r.Preset)
+		}
 		if r.AllUsers != (len(r.GroupIDs) == 0) || len(m.Domain)+len(m.DomainSuffix)+len(m.RuleSets)+len(m.IPCIDR) == 0 {
 			return fmt.Errorf("invalid scope for route %d", i)
 		}
@@ -105,3 +126,15 @@ func (n *NodeSpec) GroupRoutesChanged(before, after []UserSpec) bool {
 	}
 	return false
 }
+
+// IsDefaultExit is a node-scoped system interface, evaluated only after
+// explicit rules and private-address blocks. Legacy CIDR rules are unchanged.
+func IsDefaultExit(r GroupRoute) bool {
+	m := r.Match
+	iface, _ := r.Settings["bind_interface"].(string)
+	return r.Preset == "micloud-warp-v1" && r.AllUsers && len(r.GroupIDs) == 0 && r.Action == "route" && r.Protocol == "direct" &&
+		len(r.Settings) == 1 && warpInterface.MatchString(iface) &&
+		len(m.Domain)+len(m.DomainSuffix)+len(m.RuleSets)+len(m.Network) == 0 && slices.Equal(m.IPCIDR, []string{"0.0.0.0/0", "::/0"})
+}
+
+var warpInterface = regexp.MustCompile("^[a-zA-Z0-9_.:-]{1,15}$")

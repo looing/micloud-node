@@ -11,20 +11,20 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/common/srs"
-	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/common/geodata"
 	"google.golang.org/protobuf/proto"
 )
 
 func fixture(t *testing.T, domain string) []byte {
 	t.Helper()
-	data, err := proto.Marshal(&router.GeoSiteList{Entry: []*router.GeoSite{
-		{CountryCode: "EXAMPLE", Domain: []*router.Domain{
-			{Type: router.Domain_Domain, Value: domain},
-			{Type: router.Domain_Full, Value: "exact.invalid"},
-			{Type: router.Domain_Plain, Value: "keyword"},
-			{Type: router.Domain_Regex, Value: "^abc"},
+	data, err := proto.Marshal(&geodata.GeoSiteList{Entry: []*geodata.GeoSite{
+		{Code: "EXAMPLE", Domain: []*geodata.Domain{
+			{Type: geodata.Domain_Domain, Value: domain},
+			{Type: geodata.Domain_Full, Value: "exact.invalid"},
+			{Type: geodata.Domain_Substr, Value: "keyword"},
+			{Type: geodata.Domain_Regex, Value: "^abc"},
 		}},
-		{CountryCode: "OTHER", Domain: []*router.Domain{{Type: router.Domain_Full, Value: "other.invalid"}}},
+		{Code: "OTHER", Domain: []*geodata.Domain{{Type: geodata.Domain_Full, Value: "other.invalid"}}},
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -49,7 +49,7 @@ func TestGroupLifecycle(t *testing.T) {
 		case 3:
 			w.Write(next)
 		case 4:
-			var list router.GeoSiteList
+			var list geodata.GeoSiteList
 			proto.Unmarshal(next, &list)
 			list.Entry = list.Entry[:1]
 			b, _ := proto.Marshal(&list)

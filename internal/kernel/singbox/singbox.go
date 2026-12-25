@@ -13,7 +13,6 @@ import (
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 
-	singLog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/auth"
 	singJSON "github.com/sagernet/sing/common/json"
@@ -32,9 +31,7 @@ const drainTimeout = 5 * time.Second
 
 // SingBox implements kernel.Kernel by embedding sing-box as a Go library.
 //
-// User operations (AddUsers/RemoveUsers/UpdateUsers) use sing-box's native
-// UpdatableInbound interface, which hot-swaps user credentials without
-// restarting listeners — zero connection disruption.
+// User updates use typed adapters, independently of box lifecycle changes.
 type SingBox struct {
 	cfg config.KernelConfig
 
@@ -92,12 +89,14 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
-	data, err := json.Marshal(cfgMap)
+	return s.startLocked(nodeConfig, users, tls, false)
+}
+
+func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert, restoring bool) error {
+	data, err := json.Marshal(buildConfig(s.cfg, nodeConfig, users, tls))
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
-
 	nlog.Core().Debug("sing-box config generated", "len", len(data))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -112,7 +111,7 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	// Save old state before creating the new instance.
 	oldBox := s.box
 	oldCancel := s.cancel
-	oldCtx := s.ctx
+
 	oldTracker := s.connTracker
 
 	instance, err := box.New(box.Options{
@@ -135,32 +134,28 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 		nextTracker.SetDeviceLimitFunc(s.deviceLimitFunc)
 	}
 	instance.Router().AppendTracker(nextTracker)
-	// A changed route outbound needs a new box. Release the previous socket
-	// only after the replacement has parsed successfully and can be restored.
-	var previous adapter.InboundManager
-	if oldBox != nil && s.nodeConfig != nil && s.nodeConfig.ServerPort == nodeConfig.ServerPort &&
-		(s.nodeConfig.HasGroupRoutes() || nodeConfig.HasGroupRoutes()) {
-		previous = service.FromContext[adapter.InboundManager](oldCtx)
-		if previous == nil {
+	// The official manager owns immutable registrations. Prepare a complete
+	// successor before closing a same-port listener. An unsuccessful bind
+	// restores the previous configuration including its latest credentials.
+	samePort := oldBox != nil && s.nodeConfig.ServerPort == nodeConfig.ServerPort
+	if samePort && !restoring {
+		if err := closeInbounds(oldBox); err != nil {
 			instance.Close()
 			cancel()
-			return fmt.Errorf("previous inbound manager missing")
-		}
-		if err := previous.Remove(s.nodeConfig.Protocol + "-in"); err != nil {
-			instance.Close()
-			cancel()
-			return fmt.Errorf("release previous inbound: %w", err)
+			return errors.Join(err, s.startLocked(s.nodeConfig, s.users, s.tls, true))
 		}
 	}
 	if err := instance.Start(); err != nil {
 		instance.Close()
 		cancel()
-		if previous != nil {
-			err = errors.Join(err, s.restoreReload(previous, oldBox.Router(), true))
+		if samePort && !restoring {
+			err = errors.Join(err, s.startLocked(s.nodeConfig, s.users, s.tls, true))
 		}
 		return fmt.Errorf("start sing-box: %w", err)
 	}
-
+	if oldBox != nil && !samePort {
+		_ = closeInbounds(oldBox)
+	}
 	// New instance started successfully — swap state.
 	s.box = instance
 	s.ctx = ctx
@@ -180,7 +175,7 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 			s.draining[oldTracker] = struct{}{}
 		}
 		go func() {
-			recycleOldBox(oldBox, oldCancel, oldCtx, oldTracker)
+			recycleOldBox(oldBox, oldCancel, oldTracker)
 			s.mu.Lock()
 			delete(s.draining, oldTracker)
 			s.mu.Unlock()
@@ -194,12 +189,7 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 // recycleOldBox gracefully shuts down a previous sing-box instance in the
 // background. It closes listen sockets first, waits for connections to drain,
 // then hard-closes. This avoids blocking the new instance's startup.
-func recycleOldBox(oldBox *box.Box, oldCancel context.CancelFunc, oldCtx context.Context, oldTracker *ConnTracker) {
-	// Step 1: close listen sockets so no new connections arrive on old ports.
-	if im := service.FromContext[adapter.InboundManager](oldCtx); im != nil {
-		_ = im.Close()
-	}
-
+func recycleOldBox(oldBox *box.Box, oldCancel context.CancelFunc, oldTracker *ConnTracker) {
 	// Step 2: drain in-flight connections (best-effort).
 	if oldTracker != nil {
 		deadline := time.Now().Add(drainTimeout)
@@ -219,167 +209,23 @@ func recycleOldBox(oldBox *box.Box, oldCancel context.CancelFunc, oldCtx context
 	nlog.Core().Debug("sing-box: old instance recycled")
 }
 
-// Reload hot-swaps the inbound users and routing rules without restarting the box.
-// Routes, outbounds, and the connTracker stay alive so in-flight connections
-// continue to be tracked correctly.
-func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+// Reload leaves user-only changes on the live listener. Changes to
+// routing or transports use a new box because the upstream route table
+// and inbound manager no longer support in-place replacement.
+func (s *SingBox) Reload(nc *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	if s.box == nil {
 		return fmt.Errorf("not running")
 	}
-
-	// The router can swap rules but cannot add or replace an outbound.
-	if s.nodeConfig == nil || !reflect.DeepEqual(s.nodeConfig.GroupRoutes, nodeConfig.GroupRoutes) {
-		return fmt.Errorf("group routing changed; full restart required")
-	}
-	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
-	data, err := json.Marshal(cfgMap)
-	if err != nil {
-		return fmt.Errorf("marshal config: %w", err)
-	}
-
-	opts, err := singJSON.UnmarshalExtendedContext[option.Options](s.ctx, data)
-	if err != nil {
-		return fmt.Errorf("parse options: %w", err)
-	}
-
-	im := service.FromContext[adapter.InboundManager](s.ctx)
-	if im == nil {
-		return fmt.Errorf("inbound manager not available")
-	}
-
-	router := service.FromContext[adapter.Router](s.ctx)
-	if router == nil {
-		return fmt.Errorf("router not available")
-	}
-
-	if len(opts.Inbounds) != 1 || s.nodeConfig == nil {
-		return fmt.Errorf("reload requires one managed inbound and a running configuration")
-	}
-	if err := router.UpdateRules(opts.Route.Rules, opts.Route.RuleSet); err != nil {
-		return fmt.Errorf("update routing: %w", err)
-	}
-
-	nopFactory := singLog.NewNOPFactory()
-
-	// Configuration hash check for inbound reconstruction
-	tlsChanged := !bytes.Equal(s.tls.CertPEM, tls.CertPEM) || !bytes.Equal(s.tls.KeyPEM, tls.KeyPEM)
-	configChanged := tlsChanged || s.nodeConfig == nil || kernel.ComputeHash(nodeConfig, users) != kernel.ComputeHash(s.nodeConfig, s.users)
-
-	for _, inb := range opts.Inbounds {
-		tag := inb.Tag
-		if !configChanged {
-			if existing, ok := im.Get(tag); ok && existing.Type() == inb.Type {
-				var err error
-				switch v := existing.(type) {
-				case adapter.UpdatableInbound[option.VMessUser]:
-					if opts, ok := inb.Options.(*option.VMessInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.VLESSUser]:
-					if opts, ok := inb.Options.(*option.VLESSInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.TrojanUser]:
-					if opts, ok := inb.Options.(*option.TrojanInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.Hysteria2User]:
-					if opts, ok := inb.Options.(*option.Hysteria2InboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableShadowsocksInbound:
-					if opts, ok := inb.Options.(*option.ShadowsocksInboundOptions); ok {
-						err = v.UpdateUsersByOptions(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.TUICUser]:
-					if opts, ok := inb.Options.(*option.TUICInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.AnyTLSUser]:
-					if opts, ok := inb.Options.(*option.AnyTLSInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.MieruUser]:
-					if opts, ok := inb.Options.(*option.MieruInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[auth.User]:
-					switch opts := inb.Options.(type) {
-					case *option.NaiveInboundOptions:
-						err = v.UpdateUsers(opts.Users)
-					case *option.SocksInboundOptions:
-						err = v.UpdateUsers(opts.Users)
-					case *option.HTTPMixedInboundOptions:
-						err = v.UpdateUsers(opts.Users)
-					}
-				}
-				if err == nil {
-					continue
-				}
-				nlog.Core().Warn("incremental update failed, falling back to recreate", "tag", tag, "error", err)
-			}
+	if !nc.GroupRoutesChanged(s.users, users) && reflect.DeepEqual(s.nodeConfig, nc) && bytes.Equal(s.tls.CertPEM, tls.CertPEM) && bytes.Equal(s.tls.KeyPEM, tls.KeyPEM) {
+		if err := s.reloadInboundsLocked(users); err != nil {
+			return err
 		}
-
-		// On a port change Manager.Create starts the replacement before
-		// closing the previous listener. A failed bind leaves it available.
-		oldTag := s.nodeConfig.Protocol + "-in"
-		samePort := nodeConfig.ServerPort == s.nodeConfig.ServerPort
-		if samePort {
-			if err := im.Remove(oldTag); err != nil {
-				return errors.Join(err, s.restoreReload(im, router, false))
-			}
-		}
-		logger := nopFactory.NewLogger(fmt.Sprintf("inbound/%s[%s]", inb.Type, tag))
-		if err := im.Create(s.ctx, router, logger, tag, inb.Type, inb.Options); err != nil {
-			return errors.Join(fmt.Errorf("recreate inbound %s: %w", tag, err), s.restoreReload(im, router, samePort))
-		}
-		if !samePort && oldTag != tag {
-			if err := im.Remove(oldTag); err != nil {
-				return fmt.Errorf("remove previous inbound: %w", err)
-			}
-		}
+		s.users = users
+		return nil
 	}
-
-	// Trackers remain registered on the Router (which survives ReloadUsers).
-	// Only update the user map — do NOT re-register or traffic is double-counted.
-	if s.connTracker != nil {
-		s.connTracker.SetUserMap(buildUserMap(users))
-	}
-
-	nlog.Core().Debug("sing-box reloaded", "users", len(users))
-	s.users = users
-	s.nodeConfig = nodeConfig
-	s.tls = tls
-	return nil
-}
-
-// restoreReload runs under mu. A failed bind may have already replaced the
-// route table and, on the same port, removed the original listener.
-func (s *SingBox) restoreReload(im adapter.InboundManager, router adapter.Router, restoreListener bool) error {
-	data, err := json.Marshal(buildConfig(s.cfg, s.nodeConfig, s.users, s.tls))
-	if err != nil {
-		return fmt.Errorf("serialize rollback: %w", err)
-	}
-	opts, err := singJSON.UnmarshalExtendedContext[option.Options](s.ctx, data)
-	if err != nil {
-		return fmt.Errorf("parse rollback: %w", err)
-	}
-	if err := router.UpdateRules(opts.Route.Rules, opts.Route.RuleSet); err != nil {
-		return fmt.Errorf("restore rules: %w", err)
-	}
-	if restoreListener {
-		if len(opts.Inbounds) != 1 {
-			return fmt.Errorf("missing previous inbound")
-		}
-		old := opts.Inbounds[0]
-		if err := im.Create(s.ctx, router, singLog.NewNOPFactory().NewLogger(old.Tag), old.Tag, old.Type, old.Options); err != nil {
-			return fmt.Errorf("restore listener: %w", err)
-		}
-	}
-	return nil
+	return s.startLocked(nc, users, tls, false)
 }
 
 func (s *SingBox) Stop() {
@@ -393,14 +239,7 @@ func (s *SingBox) stop() {
 		return
 	}
 
-	// Step 1: close all listen sockets so no new connections are accepted.
-	// im.Close() sets m.started=false so the subsequent box.Close() call is a no-op
-	// for inbounds (avoids double-close), but box.Close() still tears down routers
-	// and outbounds.
-	if im := service.FromContext[adapter.InboundManager](s.ctx); im != nil {
-		_ = im.Close()
-	}
-
+	_ = closeInbounds(s.box)
 	// Step 2: wait for in-flight connections to drain naturally (best-effort).
 	if s.connTracker != nil {
 		deadline := time.Now().Add(drainTimeout)
@@ -570,11 +409,7 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 	return
 }
 
-// reloadInboundsLocked hot-swaps inbound users using UpdatableInbound.
-// It prefers updating the existing inbound directly from typed user options
-// (no config rebuild or JSON round-trip) and falls back to rebuilding from
-// the full config for protocols without an incremental updater or on error.
-// Must be called with s.mu held.
+// Called with s.mu held. Keep traffic tracking attached to the live router.
 func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 	if s.applyInboundUsersLocked(users) {
 		if s.connTracker != nil {
@@ -583,13 +418,9 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 		nlog.Core().Debug("sing-box users hot-swapped", "users", len(users))
 		return nil
 	}
-	return s.rebuildInboundsLocked(users)
+	return s.startLocked(s.nodeConfig, users, s.tls, false)
 }
 
-// applyInboundUsersLocked updates the running inbound's users in place using
-// sing-box's UpdatableInbound APIs. It returns false when the protocol has
-// no direct updater or the update fails, so the caller can fall back to a
-// full config rebuild. Must be called with s.mu held.
 func (s *SingBox) applyInboundUsersLocked(users []model.UserSpec) bool {
 	nc := s.nodeConfig
 	if nc == nil {
@@ -604,61 +435,72 @@ func (s *SingBox) applyInboundUsersLocked(users []model.UserSpec) bool {
 		return false
 	}
 
+	if scoped, ok := existing.(*managedInbound); ok {
+		existing = scoped.Inbound
+	}
 	var err error
 	switch nc.Protocol {
 	case "vmess":
-		v, ok := existing.(adapter.UpdatableInbound[option.VMessUser])
+		v, ok := existing.(userUpdater[option.VMessUser])
 		if !ok {
 			return false
 		}
 		err = v.UpdateUsers(vmessUsers(users))
 	case "vless":
-		v, ok := existing.(adapter.UpdatableInbound[option.VLESSUser])
+		v, ok := existing.(userUpdater[option.VLESSUser])
 		if !ok {
 			return false
 		}
 		err = v.UpdateUsers(vlessUsers(users, nc.Flow))
 	case "trojan":
-		v, ok := existing.(adapter.UpdatableInbound[option.TrojanUser])
+		v, ok := existing.(userUpdater[option.TrojanUser])
 		if !ok {
 			return false
 		}
 		err = v.UpdateUsers(trojanUsers(users))
-	case "hysteria":
-		if nc.Version != 2 {
+	case "hysteria", "hysteria2":
+		if nc.Protocol == "hysteria" && nc.Version != 2 {
 			return false
 		}
-		v, ok := existing.(adapter.UpdatableInbound[option.Hysteria2User])
+		v, ok := existing.(userUpdater[option.Hysteria2User])
 		if !ok {
 			return false
 		}
 		err = v.UpdateUsers(hysteria2Users(users))
 	case "tuic":
-		v, ok := existing.(adapter.UpdatableInbound[option.TUICUser])
+		v, ok := existing.(userUpdater[option.TUICUser])
 		if !ok {
 			return false
 		}
 		err = v.UpdateUsers(tuicUsers(users))
 	case "anytls":
-		v, ok := existing.(adapter.UpdatableInbound[option.AnyTLSUser])
+		v, ok := existing.(userUpdater[option.AnyTLSUser])
 		if !ok {
 			return false
 		}
 		err = v.UpdateUsers(anyTLSUsers(users))
 	case "shadowsocks":
-		v, ok := existing.(adapter.UpdatableShadowsocksInbound)
-		if !ok {
+		opts := shadowsocksUsers(nc.Cipher, users)
+		switch v := existing.(type) {
+		case interface {
+			UpdateUsers([]string, []string) error
+		}:
+			names, keys := make([]string, len(opts)), make([]string, len(opts))
+			for i, u := range opts {
+				names[i], keys[i] = u.Name, u.Password
+			}
+			err = v.UpdateUsers(names, keys)
+		default:
 			return false
 		}
-		err = v.UpdateUsersByOptions(shadowsocksUsers(nc.Cipher, users))
 	case "naive":
-		v, ok := existing.(adapter.UpdatableInbound[auth.User])
+		v, ok := existing.(userUpdater[auth.User])
 		if !ok {
 			return false
 		}
 		err = v.UpdateUsers(naiveUsers(users))
 	case "socks", "http":
-		v, ok := existing.(adapter.UpdatableInbound[auth.User])
+		v, ok := existing.(userUpdater[auth.User])
 		if !ok {
 			return false
 		}
@@ -672,101 +514,6 @@ func (s *SingBox) applyInboundUsersLocked(users []model.UserSpec) bool {
 		return false
 	}
 	return true
-}
-
-// rebuildInboundsLocked is the fallback hot-swap path: it rebuilds the full
-// config and re-parses sing-box options to obtain the new user lists.
-// Must be called with s.mu held.
-func (s *SingBox) rebuildInboundsLocked(users []model.UserSpec) error {
-	cfgMap := buildConfig(s.cfg, s.nodeConfig, users, s.tls)
-	data, err := json.Marshal(cfgMap)
-	if err != nil {
-		return fmt.Errorf("marshal config: %w", err)
-	}
-
-	opts, err := singJSON.UnmarshalExtendedContext[option.Options](s.ctx, data)
-	if err != nil {
-		return fmt.Errorf("parse options: %w", err)
-	}
-
-	im := service.FromContext[adapter.InboundManager](s.ctx)
-	if im == nil {
-		return fmt.Errorf("inbound manager not available")
-	}
-
-	router := service.FromContext[adapter.Router](s.ctx)
-	if router == nil {
-		return fmt.Errorf("router not available")
-	}
-
-	nopFactory := singLog.NewNOPFactory()
-
-	for _, inb := range opts.Inbounds {
-		tag := inb.Tag
-		if existing, ok := im.Get(tag); ok && existing.Type() == inb.Type {
-			var err error
-			switch v := existing.(type) {
-			case adapter.UpdatableInbound[option.VMessUser]:
-				if opts, ok := inb.Options.(*option.VMessInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.VLESSUser]:
-				if opts, ok := inb.Options.(*option.VLESSInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.TrojanUser]:
-				if opts, ok := inb.Options.(*option.TrojanInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.Hysteria2User]:
-				if opts, ok := inb.Options.(*option.Hysteria2InboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableShadowsocksInbound:
-				if opts, ok := inb.Options.(*option.ShadowsocksInboundOptions); ok {
-					err = v.UpdateUsersByOptions(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.TUICUser]:
-				if opts, ok := inb.Options.(*option.TUICInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.AnyTLSUser]:
-				if opts, ok := inb.Options.(*option.AnyTLSInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.MieruUser]:
-				if opts, ok := inb.Options.(*option.MieruInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[auth.User]:
-				switch opts := inb.Options.(type) {
-				case *option.NaiveInboundOptions:
-					err = v.UpdateUsers(opts.Users)
-				case *option.SocksInboundOptions:
-					err = v.UpdateUsers(opts.Users)
-				case *option.HTTPMixedInboundOptions:
-					err = v.UpdateUsers(opts.Users)
-				}
-			}
-			if err == nil {
-				continue
-			}
-			nlog.Core().Warn("incremental update failed, recreating inbound", "tag", tag, "error", err)
-		}
-
-		_ = im.Remove(tag)
-		logger := nopFactory.NewLogger(fmt.Sprintf("inbound/%s[%s]", inb.Type, tag))
-		if err := im.Create(s.ctx, router, logger, tag, inb.Type, inb.Options); err != nil {
-			return fmt.Errorf("recreate inbound %s: %w", tag, err)
-		}
-	}
-
-	if s.connTracker != nil {
-		s.connTracker.SetUserMap(buildUserMap(users))
-	}
-
-	nlog.Core().Debug("sing-box users hot-swapped", "users", len(users))
-	return nil
 }
 
 // ─── Observability ──────────────────────────────────────────────────────────

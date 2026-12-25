@@ -7,6 +7,7 @@ import (
 
 func applyGroupRoutes(cfg M, n *model.NodeSpec, users []model.UserSpec) {
 	var rules []M
+	var fallback string
 	sniff := false
 	route := cfg["routing"].(M)
 	for i, r := range n.GroupRoutes {
@@ -34,6 +35,12 @@ func applyGroupRoutes(cfg M, n *model.NodeSpec, users []model.UserSpec) {
 			out = outboundConfigToXray(o)
 		}
 		cfg["outbounds"] = append(cfg["outbounds"].([]M), out)
+		if model.IsDefaultExit(r) {
+			if fallback == "" {
+				fallback = o.Tag
+			}
+			continue
+		}
 		var domains []string
 		for _, v := range m.Domain {
 			domains = append(domains, "full:"+v)
@@ -64,5 +71,9 @@ func applyGroupRoutes(cfg M, n *model.NodeSpec, users []model.UserSpec) {
 		inbounds[0]["sniffing"] = M{"enabled": true, "destOverride": []string{"http", "tls", "quic"}, "routeOnly": true}
 	}
 
-	route["rules"] = append(rules, route["rules"].([]M)...)
+	rules = append(rules, route["rules"].([]M)...)
+	if fallback != "" {
+		rules = append(rules, M{"type": "field", "network": "tcp,udp", "outboundTag": fallback})
+	}
+	route["rules"] = rules
 }

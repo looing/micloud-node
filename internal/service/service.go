@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"sort"
 	"strings"
 	"sync"
@@ -1316,6 +1317,20 @@ func (s *Service) prepareConfig(ctx context.Context, spec *model.NodeSpec) error
 func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model.NodeSpec, tls kernel.TLSCert) error {
 	if spec == nil {
 		return fmt.Errorf("node spec is nil")
+	}
+	// Check only on a config change, before touching the active listener.
+	for _, r := range spec.GroupRoutes {
+		if !model.IsDefaultExit(r) {
+			continue
+		}
+		name := r.Settings["bind_interface"].(string)
+		device, err := net.InterfaceByName(name)
+		if err != nil {
+			return fmt.Errorf("WARP interface %q: %w", name, err)
+		}
+		if device.Flags&net.FlagUp == 0 || device.Flags&net.FlagLoopback != 0 {
+			return fmt.Errorf("WARP interface %q is down or loopback", name)
+		}
 	}
 	if err := validateKernelBuildFeatures(cfg, spec); err != nil {
 		return err

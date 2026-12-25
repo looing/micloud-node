@@ -50,17 +50,28 @@ func testPlain(t testing.TB, target string) []Rule {
 }
 
 func TestPlainForward(t *testing.T) {
-	tcp, e := net.Listen("tcp4", "127.0.0.1:0")
+	// Windows may reserve a UDP port that is free for TCP. Keep both
+	// sockets bound while selecting a port for this dual-protocol fixture.
+	var tcp net.Listener
+	var udp *net.UDPConn
+	var e error
+	for range 100 {
+		tcp, e = net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", 10000+mathrand.IntN(38000)))
+		if e != nil {
+			continue
+		}
+		udp, e = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: tcp.Addr().(*net.TCPAddr).Port})
+		if e == nil {
+			break
+		}
+		tcp.Close()
+	}
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer tcp.Close()
-	port := tcp.Addr().(*net.TCPAddr).Port
-	udp, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
-	if e != nil {
-		t.Fatal(e)
-	}
 	defer udp.Close()
+	port := tcp.Addr().(*net.TCPAddr).Port
 	r := testPlain(t, tcp.Addr().String())
 	if t.Name() == "TestManyLanes" {
 		r[0].Lanes = 3

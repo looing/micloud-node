@@ -1,0 +1,45 @@
+name: Review upstream kernels
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare stable releases to the pinned module and commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sing=$(awk '$1=="github.com/sagernet/sing-box" { print $2 }' go.mod)
+          xray=$(awk '$1=="github.com/xtls/xray-core" { print $2 }' go.mod)
+          latest_sing=$(gh api repos/SagerNet/sing-box/releases/latest --jq .tag_name)
+          latest_xray=$(gh api repos/XTLS/Xray-core/releases/latest --jq .tag_name)
+          commit=$(gh api "repos/XTLS/Xray-core/commits/$latest_xray" --jq .sha)
+          echo "sing-box $sing / $latest_sing"
+          echo "Xray $xray / $latest_xray ($commit)"
+          if [[ -z "$sing" || -z "$xray" || "$latest_sing" != "$sing" || "$commit" != "${xray##*-}"* ]]; then
+            echo "::error::Review upstream updates, rebase patches and verify before upgrading."
+            exit 1
+          fi
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make test integration

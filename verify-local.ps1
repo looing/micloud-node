@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All','Continuity','WeakLink','Load','Reload','PanelRecovery','ReportRecovery','Churn','Accounting','Protocols','FinalReport','UDP','Relay','ConcurrentSync','Soak','Regression','Bench','BuildLinux','BuildWindows')]
+    [ValidateSet('All','Continuity','WeakLink','Load','Reload','PanelRecovery','ReportRecovery','Churn','Accounting','Rate','Protocols','FinalReport','UDP','Relay','ConcurrentSync','Soak','Regression','Bench','BuildLinux','BuildWindows')]
     [string]$Stage = 'All',
     [ValidateRange(1,100)][int]$Count = 1,
     [ValidateRange(1,720)][int]$Minutes = 120,
@@ -9,8 +9,6 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $previous = @{}
-$patchFiles = @()
-$patchDir = $null
 foreach ($key in 'Path','TEMP','TMP','GOCACHE','CGO_ENABLED','GOPROXY','GOOS','GOARCH','GORACE','GOFLAGS') {
     $previous[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
 }
@@ -32,6 +30,8 @@ try {
     $env:GORACE = 'halt_on_error=1'
     $env:CGO_ENABLED = '1'
     $env:GOPROXY = 'off'
+    & python tools/prepare.py
+    if ($LASTEXITCODE -ne 0) { throw 'Kernel preparation failed' }
     if ($Stage -eq 'BuildLinux') {
         $env:CGO_ENABLED = '0'
         $env:GOOS = 'linux'
@@ -57,32 +57,8 @@ try {
         }
         return
     }
-    # Backport timer synchronization for concurrent Windows network callbacks.
-    # Keep the Go module cache untouched. Fail closed when the pinned source changes.
-    $module = & go list -mod=readonly -m -f '{{.Dir}}' github.com/sagernet/sing-tun
-    if ($LASTEXITCODE -ne 0 -or !$module) { throw 'Missing sing-tun module' }
-    $source = Join-Path $module 'monitor_shared.go'
-    if ((Get-FileHash -LiteralPath $source).Hash -ne '9151EB636EC9ECC15C58F4D729FC0876EA7FA5D663D8C0E3E54877B823E576CA') {
-        throw 'Review Windows monitor fix for new sing-tun version'
-    }
-    $prefix = Join-Path $env:TEMP ("network-monitor-" + [guid]::NewGuid())
-    $patchFiles = @("$prefix.mod","$prefix.sum")
-    $patchDir = "$prefix-src"
-    Copy-Item -LiteralPath $module -Destination $patchDir -Recurse
-    Copy-Item go.mod "$prefix.mod"
-    Copy-Item go.sum "$prefix.sum"
-    $code = [IO.File]::ReadAllText($source)
-    $code = $code.Replace('delayCheckUpdate() {', "delayCheckUpdate() {`n`tm.access.Lock()`n`tdefer m.access.Unlock()")
-    $code = $code.Replace('type defaultInterfaceMonitor struct {', "type defaultInterfaceMonitor struct {`n`tcheckMu sync.Mutex")
-    $code = $code.Replace('postCheckUpdate() {', "postCheckUpdate() {`n`tm.checkMu.Lock()`n`tdefer m.checkMu.Unlock()")
-    $target = Join-Path $patchDir 'monitor_shared.go'
-    (Get-Item -LiteralPath $target).IsReadOnly = $false
-    [IO.File]::WriteAllText($target,$code)
-    & go mod edit "-modfile=$prefix.mod" "-replace=github.com/sagernet/sing-tun=$patchDir"
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot prepare Windows monitor fix' }
-    $env:GOFLAGS = "$env:GOFLAGS `"-modfile=$prefix.mod`""
-    if ((& go list -m -f '{{.Dir}}' github.com/sagernet/sing-tun) -ne $patchDir) { throw 'Missing monitor fix' }
-    Write-Host 'Using Windows sing-tun monitor synchronization patch'
+    # Current sing-tun includes the network callback synchronization fix.
+    $prefix = Join-Path $env:TEMP ("micloud-" + [guid]::NewGuid())
     if ($Stage -eq 'BuildWindows') {
         $env:CGO_ENABLED = '0'
         Invoke-NodeCheck build -mod=readonly -o "$prefix.exe" ./cmd/micloud-node
@@ -90,15 +66,13 @@ try {
         return
     }
     if ($Stage -in 'All','Regression') {
-        Copy-Item internal/kernel/singbox/testdata/monitor_windows_test.go (Join-Path $patchDir 'node_monitor_windows_test.go')
-        Invoke-NodeCheck test -race -count=5 -run '^TestSimultaneousNetworkNotifications$' github.com/sagernet/sing-tun
         Invoke-NodeCheck test -count=1 ./...
         Invoke-NodeCheck test -race -count=1 ./internal/...
     }
     if ($Stage -eq 'Bench') {
         Invoke-NodeCheck test -run '^$' -bench '^Benchmark(Process|UpdateBuckets|UserHash)$' -benchtime=300ms "-count=$Count" ./internal/tracker ./internal/limiter ./internal/service
     } elseif ($Stage -ne 'Regression') {
-        $pattern = if ($Stage -eq 'All') { '^TestLocal(Continuity|WeakLink|Load|Reload|PanelRecovery|ReportRecovery|Churn|Accounting|Protocols|FinalReport|UDP|Relay|ConcurrentSync)$' } else { '^TestLocal' + $Stage + '$' }
+        $pattern = if ($Stage -eq 'All') { '^TestLocal(Continuity|WeakLink|Load|Reload|PanelRecovery|ReportRecovery|Churn|Accounting|Protocols|FinalReport|UDP|Relay|ConcurrentSync|Rate)$' } else { '^TestLocal' + $Stage + '$' }
         $timeout = 150 * $Count
         $extra = @()
         if ($Stage -eq 'Soak') {
@@ -114,13 +88,13 @@ try {
         }
         Write-Host "Running $pattern $extra"
         $trace = $false
-        $output = & go test -tags integration -race -v "-count=$Count" "-timeout=${timeout}s" -run $pattern ./internal/service @extra |
+        $output = & go test -tags 'integration with_quic with_utls' -race -v "-count=$Count" "-timeout=${timeout}s" -run $pattern ./internal/service @extra |
             ForEach-Object {
                 if ($_ -match 'WARNING: DATA RACE|^panic|^fatal error') { $trace = $true }
                 if ($trace -or $_ -match '^--- |^\s+--- |^ok\s|_test.go:\d+:|^PASS$|^FAIL|^panic|WARNING: DATA RACE|^# |\.go:\d+:') { Write-Host $_; $_ }
             }
         if ($LASTEXITCODE -ne 0) { throw "Integration tests failed (exit $LASTEXITCODE)" }
-        $expected = if ($Stage -eq 'All') { 13 } else { 1 }
+        $expected = if ($Stage -eq 'All') { 14 } else { 1 }
         if (@($output -match '^--- PASS: TestLocal').Count -ne ($expected * $Count)) { throw 'Missing test results' }
         if ($Stage -eq 'Soak' -and @($output -match 'verified frames, .*temporary users').Count -ne ($instances * $Count)) { throw 'Missing soak results' }
     }
@@ -128,14 +102,5 @@ try {
     Pop-Location
     foreach ($key in $previous.Keys) {
         [Environment]::SetEnvironmentVariable($key,$previous[$key],'Process')
-    }
-    foreach ($file in $patchFiles) {
-        if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file }
-    }
-    if ($patchDir -and (Test-Path -LiteralPath $patchDir -PathType Container)) {
-        $resolved = (Resolve-Path -LiteralPath $patchDir).Path
-        if ((Split-Path $resolved) -ne (Resolve-Path (Join-Path $ToolRoot 'tmp')).Path -or
-            (Split-Path $resolved -Leaf) -notmatch '^network-monitor-[a-f0-9-]{36}-src$') { throw 'Unexpected cleanup path' }
-        Remove-Item -LiteralPath $resolved -Force -Recurse
     }
 }

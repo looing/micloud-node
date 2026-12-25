@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/looing/micloud-node/internal/kernel/singbox/mieru"
 	"reflect"
 	"testing"
 
@@ -28,14 +29,15 @@ func (c *captureInbound[T]) UpdateUsers(users []T) error {
 	return nil
 }
 
-// captureShadowsocksInbound records UpdateUsersByOptions calls.
 type captureShadowsocksInbound struct {
 	adapter.Inbound
 	got []option.ShadowsocksUser
 }
 
-func (c *captureShadowsocksInbound) UpdateUsersByOptions(users []option.ShadowsocksUser) error {
-	c.got = users
+func (c *captureShadowsocksInbound) UpdateUsers(names, keys []string) error {
+	for i, name := range names {
+		c.got = append(c.got, option.ShadowsocksUser{Name: name, Password: keys[i]})
+	}
 	return nil
 }
 
@@ -216,7 +218,7 @@ func TestApplyInboundUsersLockedFallsBack(t *testing.T) {
 	users := []model.UserSpec{{ID: 1, UUID: "uuid-1"}}
 
 	t.Run("unsupported protocol", func(t *testing.T) {
-		im := &fakeInboundManager{tag: "mieru-in", inbound: &captureInbound[option.MieruUser]{}}
+		im := &fakeInboundManager{tag: "mieru-in", inbound: &captureInbound[mieru.MieruUser]{}}
 		s := &SingBox{ctx: contextWithInboundManager(im), nodeConfig: &model.NodeSpec{Protocol: "mieru"}}
 		if s.applyInboundUsersLocked(users) {
 			t.Fatal("mieru should fall back to the full rebuild path")

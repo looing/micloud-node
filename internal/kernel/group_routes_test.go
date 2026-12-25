@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/looing/micloud-node/internal/kernel/geodata"
-	"github.com/xtls/xray-core/app/router"
+	xgeo "github.com/xtls/xray-core/common/geodata"
 	"google.golang.org/protobuf/proto"
 	"net"
 	"strings"
@@ -67,7 +67,7 @@ func routeAssets(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("XRAY_LOCATION_ASSET", dir)
-	sites := &router.GeoSiteList{Entry: []*router.GeoSite{{CountryCode: "SAMPLE", Domain: []*router.Domain{{Type: router.Domain_Domain, Value: "go.invalid"}}}}}
+	sites := &xgeo.GeoSiteList{Entry: []*xgeo.GeoSite{{Code: "SAMPLE", Domain: []*xgeo.Domain{{Type: xgeo.Domain_Domain, Value: "go.invalid"}}}}}
 	data, err := proto.Marshal(sites)
 	if err != nil {
 		t.Fatal(err)
@@ -159,8 +159,17 @@ func TestGroupUserRouting(t *testing.T) {
 			reload(byFile)
 			check(0, false)
 			check(1, true)
-			proxy.Close()
+			// Explicit group blocks must precede other group routing.
+			preset := n
+			preset.GroupRoutes = []model.GroupRoute{
+				{Preset: "micloud-ai-v1", GroupIDs: []int{10}, Match: match, Action: "reject"},
+				{AllUsers: true, Match: match, Action: "route", Protocol: "socks", Settings: enabled.GroupRoutes[0].Settings},
+			}
+			reload(preset)
+			check(0, true)
 			check(1, false)
+			proxy.Close()
+			check(0, false)
 		})
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/looing/micloud-node/internal/machine"
 	"github.com/looing/micloud-node/internal/nlog"
 	"github.com/looing/micloud-node/internal/service"
+	"github.com/looing/micloud-node/internal/serviceprobe"
 )
 
 var (
@@ -95,6 +96,11 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		}
 	}()
 
+	// A probe describes a physical egress. Run once per process, not per
+	// logical node or configuration reload.
+	probeCtx, stopProbe := context.WithCancel(context.Background())
+	defer stopProbe()
+	go serviceprobe.Run(probeCtx)
 	for root := initialRoot; ; {
 		ctx, cancel := context.WithCancel(context.Background())
 

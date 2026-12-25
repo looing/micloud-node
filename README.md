@@ -8,6 +8,10 @@ Node backend for [Xboard](https://github.com/cedar2025/Xboard). Supports `sing-b
 
 > **Disclaimer**: This project is for educational and learning purposes only.
 
+## 从源码构建
+
+需要 Go 1.27、Git 和 Python 3。首次检出或更新依赖、补丁后先执行 `python3 tools/prepare.py`，Windows 可用 `python tools/prepare.py`。`make build-linux`、`make build-linux-arm64`、`make test integration` 和 `verify-local.ps1` 已包含准备步骤。运行发布的二进制不需要 Python。详见[内核维护、验证和出口设置](KERNEL-UPGRADE.md)。
+
 ## Features
 
 - Protocols: V2Ray family, Trojan, Shadowsocks, Hysteria2, TUIC, AnyTLS

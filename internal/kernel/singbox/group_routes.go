@@ -9,14 +9,14 @@ import (
 
 func applyGroupRoutes(cfg M, n *model.NodeSpec, users []model.UserSpec, dir string) {
 	var rules []M
-	sniff := false
+	sniffAll := false
+	var sniffUsers []string
 	route := cfg["route"].(M)
 	sets, _ := route["rule_set"].([]M)
 	seen := map[string]bool{}
 	for i, r := range n.GroupRoutes {
 		// Keep outbounds available when the first group member arrives on a user-only reload.
 		m := r.Match
-		sniff = sniff || len(m.Domain)+len(m.DomainSuffix)+len(m.RuleSets) > 0
 		o := model.RouteOutbound(i, r)
 
 		switch r.Action {
@@ -30,6 +30,12 @@ func applyGroupRoutes(cfg M, n *model.NodeSpec, users []model.UserSpec, dir stri
 				cfg["outbounds"] = append(cfg["outbounds"].([]M), outboundConfigToSingbox(o))
 			}
 		}
+		if model.IsDefaultExit(r) {
+			if route["final"] == "direct" {
+				route["final"] = o.Tag
+			}
+			continue
+		}
 		var ids []string
 		if !r.AllUsers {
 			for _, u := range model.MatchedUsers(r, users) {
@@ -42,6 +48,14 @@ func applyGroupRoutes(cfg M, n *model.NodeSpec, users []model.UserSpec, dir stri
 			// An empty user filter would match everyone.
 			if len(ids) == 0 {
 				continue
+			}
+		}
+		// Leave unrelated users on the normal path for group-only domain rules.
+		if len(m.Domain)+len(m.DomainSuffix)+len(m.RuleSets) > 0 {
+			if r.AllUsers {
+				sniffAll = true
+			} else if !sniffAll {
+				sniffUsers = append(sniffUsers, ids...)
 			}
 		}
 		add := func(field string, values []string) {
@@ -78,8 +92,12 @@ func applyGroupRoutes(cfg M, n *model.NodeSpec, users []model.UserSpec, dir stri
 	if len(sets) > 0 {
 		route["rule_set"] = sets
 	}
-	if sniff {
-		rules = append([]M{{"action": "sniff", "sniffer": []string{"http", "tls", "quic"}, "timeout": "300ms"}}, rules...)
+	if sniffAll || len(sniffUsers) > 0 {
+		sniff := M{"action": "sniff", "sniffer": []string{"http", "tls", "quic"}, "timeout": "300ms"}
+		if !sniffAll {
+			sniff["auth_user"] = sniffUsers
+		}
+		rules = append([]M{sniff}, rules...)
 	}
 
 	route["rules"] = append(rules, route["rules"].([]M)...)

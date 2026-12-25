@@ -7,7 +7,6 @@ import (
 
 	"github.com/looing/micloud-node/internal/model"
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/transport"
 )
 
 func newTestDispatcher() *LimitDispatcher {
@@ -199,7 +198,7 @@ func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
 
 	origReader := nopReader{}
 	origWriter := &closeTrackingWriter{Writer: buf.Discard, onClose: func() {}}
-	link := &transport.Link{Reader: origReader, Writer: origWriter}
+	link := &buf.Link{Reader: origReader, Writer: origWriter}
 
 	ld.trackLink(link, email, "1.1.1.1", true)
 
@@ -219,7 +218,7 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 		t.Fatal("first connection should be allowed")
 	}
 
-	link := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
+	link := &buf.Link{Reader: nopReader{}, Writer: buf.Discard}
 	ld.trackLink(link, email, "1.1.1.1", true)
 
 	if got := ld.connCount.Load(); got != 1 {

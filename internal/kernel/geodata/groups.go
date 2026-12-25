@@ -19,7 +19,7 @@ import (
 	"github.com/sagernet/sing-box/common/srs"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
-	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/common/geodata"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -259,13 +259,13 @@ func snapshotKey(data []byte, needed map[string]bool, dir string) string {
 }
 
 func compileSites(data []byte, needed map[string]bool) (map[string][]byte, error) {
-	var list router.GeoSiteList
+	var list geodata.GeoSiteList
 	if err := proto.Unmarshal(data, &list); err != nil {
 		return nil, fmt.Errorf("decode geosite.dat: %w", err)
 	}
-	sites := map[string]*router.GeoSite{}
+	sites := map[string]*geodata.GeoSite{}
 	for _, site := range list.Entry {
-		key := strings.ToLower(site.CountryCode)
+		key := strings.ToLower(site.Code)
 		if _, ok := needed[key]; ok {
 			sites[key] = site
 		}
@@ -283,13 +283,13 @@ func compileSites(data []byte, needed map[string]bool) (map[string][]byte, error
 				return nil, fmt.Errorf("empty domain in %s", name)
 			}
 			switch domain.Type {
-			case router.Domain_Full:
+			case geodata.Domain_Full:
 				rule.Domain = append(rule.Domain, value)
-			case router.Domain_Domain:
+			case geodata.Domain_Domain:
 				rule.DomainSuffix = append(rule.DomainSuffix, value)
-			case router.Domain_Plain:
+			case geodata.Domain_Substr:
 				rule.DomainKeyword = append(rule.DomainKeyword, value)
-			case router.Domain_Regex:
+			case geodata.Domain_Regex:
 				if _, err := regexp.Compile(value); err != nil {
 					return nil, fmt.Errorf("invalid regexp in %s: %w", name, err)
 				}

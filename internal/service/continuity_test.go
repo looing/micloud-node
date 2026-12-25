@@ -98,6 +98,14 @@ func withLocalNode(t *testing.T, protocol string, cert kernel.TLSCert, respond f
 				rule = map[string]any{"ip_cidr": []string{"127.0.0.1/32"}, "port": port, "outbound": "direct"}
 			}
 			nc.CustomRoutes = []map[string]any{rule}
+			// Xray 26.12 also filters private destinations at the outbound.
+			// Limit the test exception to this fixture's one TCP/UDP echo endpoint.
+			if k.Name() == "xray" {
+				nc.CustomOutbounds = []model.OutboundConfig{{Tag: "direct", Protocol: "freedom", Settings: map[string]any{"firewall": []map[string]any{
+					{"action": "allow", "ip": []string{"127.0.0.1/32"}, "port": fmt.Sprint(port)},
+					{"action": "block"},
+				}}}}
+			}
 			a := model.UserSpec{ID: 1, UUID: "11111111-1111-1111-1111-111111111111"}
 
 			s := newTestService(k)

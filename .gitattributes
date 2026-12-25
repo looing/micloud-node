@@ -1,2 +1,4 @@
 install.sh text eol=lf
 Makefile text eol=lf
+
+*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab

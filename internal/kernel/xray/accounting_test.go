@@ -6,7 +6,7 @@ import (
 
 	"github.com/looing/micloud-node/internal/model"
 	xrayCore "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/app/stats"
 )
 
 func TestAccountingMultipleManagers(t *testing.T) {
