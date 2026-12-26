@@ -16,16 +16,18 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 	var certCfg *config.CertConfig
 	if nc.CertConfig != nil {
 		certCfg = &config.CertConfig{
-			CertMode:    nc.CertConfig.CertMode,
-			Domain:      nc.CertConfig.Domain,
-			Email:       nc.CertConfig.Email,
-			DNSProvider: nc.CertConfig.DNSProvider,
-			DNSEnv:      nc.CertConfig.DNSEnv,
-			HTTPPort:    nc.CertConfig.HTTPPort,
-			CertFile:    nc.CertConfig.CertFile,
-			KeyFile:     nc.CertConfig.KeyFile,
-			CertContent: nc.CertConfig.CertContent,
-			KeyContent:  nc.CertConfig.KeyContent,
+			CertMode:        nc.CertConfig.CertMode,
+			Domain:          nc.CertConfig.Domain,
+			Email:           nc.CertConfig.Email,
+			DNSProvider:     nc.CertConfig.DNSProvider,
+			DNSEnv:          nc.CertConfig.DNSEnv,
+			HTTPPort:        nc.CertConfig.HTTPPort,
+			CertFile:        nc.CertConfig.CertFile,
+			KeyFile:         nc.CertConfig.KeyFile,
+			CertContent:     nc.CertConfig.CertContent,
+			KeyContent:      nc.CertConfig.KeyContent,
+			SiteCertContent: nc.CertConfig.SiteCertContent,
+			SiteKeyContent:  nc.CertConfig.SiteKeyContent,
 		}
 	}
 
@@ -90,6 +92,7 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 	}
 
 	return &NodeSpec{
+		ConfigRevision:      nc.ConfigRevision,
 		GroupRoutes:         nc.GroupRoutes,
 		Protocol:            nc.Protocol,
 		ListenIP:            nc.ListenIP,
@@ -156,16 +159,18 @@ func (n *NodeSpec) ToPanel() *panel.NodeConfig {
 	var certCfg *panel.CertConfig
 	if n.CertConfig != nil {
 		certCfg = &panel.CertConfig{
-			CertMode:    n.CertConfig.CertMode,
-			Domain:      n.CertConfig.Domain,
-			Email:       n.CertConfig.Email,
-			DNSProvider: n.CertConfig.DNSProvider,
-			DNSEnv:      n.CertConfig.DNSEnv,
-			HTTPPort:    n.CertConfig.HTTPPort,
-			CertFile:    n.CertConfig.CertFile,
-			KeyFile:     n.CertConfig.KeyFile,
-			CertContent: n.CertConfig.CertContent,
-			KeyContent:  n.CertConfig.KeyContent,
+			CertMode:        n.CertConfig.CertMode,
+			Domain:          n.CertConfig.Domain,
+			Email:           n.CertConfig.Email,
+			DNSProvider:     n.CertConfig.DNSProvider,
+			DNSEnv:          n.CertConfig.DNSEnv,
+			HTTPPort:        n.CertConfig.HTTPPort,
+			CertFile:        n.CertConfig.CertFile,
+			KeyFile:         n.CertConfig.KeyFile,
+			CertContent:     n.CertConfig.CertContent,
+			KeyContent:      n.CertConfig.KeyContent,
+			SiteCertContent: n.CertConfig.SiteCertContent,
+			SiteKeyContent:  n.CertConfig.SiteKeyContent,
 		}
 	}
 
@@ -230,6 +235,7 @@ func (n *NodeSpec) ToPanel() *panel.NodeConfig {
 	}
 
 	return &panel.NodeConfig{
+		ConfigRevision:      n.ConfigRevision,
 		GroupRoutes:         n.GroupRoutes,
 		Protocol:            n.Protocol,
 		ListenIP:            n.ListenIP,

@@ -134,6 +134,8 @@ func normalizeProto(p string) string {
 		return "hysteria2"
 	case "tuic":
 		return "tuic"
+	case "shadowquic":
+		return "shadowquic"
 	case "anytls":
 		return "anytls"
 	case "naive":

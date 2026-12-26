@@ -292,10 +292,19 @@ func (x *Xray) Stop() {
 	x.mu.Lock()
 	inst := x.instance
 	ld := x.limitDispatcher
+	previous, tag := x.nodeConfig, x.inboundTag
 	x.instance = nil
 	x.limitDispatcher = nil
 	x.mu.Unlock()
 
+	// Switching between the ordinary and dual XHTTP gates may immediately
+	// rebind the same public port. Release listeners before async recycling.
+	if inst != nil && inst.Inbound != nil && previous != nil && previous.Network == "xhttp" {
+		if previous.XHTTPBackendPort != 0 {
+			_ = inst.Inbound.RetireHandler("xhttp-reality-in")
+		}
+		_ = inst.Inbound.RetireHandler(tag)
+	}
 	if ld != nil {
 		drainConns(ld, drainTimeout)
 	}

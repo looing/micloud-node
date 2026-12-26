@@ -3,11 +3,12 @@
 #
 # Full loadable sample (WARP outbound + unified route): config.example.warp.yml
 
-# ── Single node (simplest) ──
+# ── Single machine ──
 # panel:
-#   url: "https://panel.example.com"
-#   token: "your-api-key"
-#   node_id: 1
+#   url: "https://gateway.example.com"
+# machine:
+#   machine_id: 1
+#   token_env: "MACHINE_TOKEN"
 
 # ── Multiple instances ──
 # kernel:
@@ -16,13 +17,14 @@
 #   level: "info"
 # instances:
 #   - panel:
-#       url: "https://panel.example.com"
-#       token: "api-key-1"
-#       node_id: 1
+#       url: "https://gateway.example.com"
+#     machine:
+#       machine_id: 1
+#       token_env: "MACHINE_TOKEN_1"
 #   - panel:
-#       url: "https://panel.example.com"
+#       url: "https://gateway.example.com"
 #     machine:
 #       machine_id: 2
-#       token: "machine-token-2"
+#       token_env: "MACHINE_TOKEN_2"
 #     log:
 #       level: "debug"   # override for this instance only

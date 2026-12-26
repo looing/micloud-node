@@ -142,6 +142,12 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 			nlog.Core().Error("failed to normalize config", "error", err)
 			os.Exit(1)
 		}
+		for _, inst := range instances {
+			if !inst.IsMachineMode() && !inst.IsStandalone() {
+				nlog.Core().Error("Gateway requires machine mode: set machine.machine_id and machine.token instead of node credentials")
+				os.Exit(1)
+			}
+		}
 		if err := config.ValidateStartupLayout(instances); err != nil {
 			nlog.Core().Error("startup layout validation failed", "error", err)
 			os.Exit(1)

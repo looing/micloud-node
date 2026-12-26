@@ -17,8 +17,8 @@ Node backend for [Xboard](https://github.com/cedar2025/Xboard). Supports `sing-b
 - Protocols: V2Ray family, Trojan, Shadowsocks, Hysteria2, TUIC, AnyTLS
 - Sync: WebSocket push + REST polling dual channel
 - User controls: speed limit, device limit, alive-IP tracking, hot update
-- Deploy modes: node mode, machine mode, standalone mode
-- Multi-instance: single process binding multiple panels / nodes
+- Deploy modes: machine mode for Gateway, standalone mode for local use
+- Multi-instance: single process binding multiple machine bindings
 
 ## Install
 
@@ -26,12 +26,11 @@ Node backend for [Xboard](https://github.com/cedar2025/Xboard). Supports `sing-b
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/looing/micloud-node/main/install.sh -o install.sh
-# Review the script before running it. Choose machine or node mode.
+# Review the script before running it. Use the Gateway URL and the token of the assigned server.
 sudo -v
 read -rs -p 'Machine token: ' token
 printf '%s\n' "$token" | sudo -n bash install.sh --mode machine --panel https://panel.example.com --token-stdin --machine-id 1
 unset token
-# For node mode, use --mode node and --node-id instead of --machine-id.
 ```
 
 ## xbctl
@@ -41,15 +40,16 @@ Run `xbctl` after installation for help. Common commands:
 ```bash
 xbctl list                          # list all instances
 xbctl status                        # running status
-printf '%s\n' "$node_token" | xbctl bind add-node --panel-url URL --token-stdin --node-id 1
 printf '%s\n' "$machine_token" | xbctl bind add-machine --panel-url URL --token-stdin --machine-id 1
-xbctl bind remove-node --panel URL --node-id 1
+xbctl bind remove-machine --panel URL --machine-id 1
 xbctl service restart
 ```
 
 ## Configuration
 
-Legacy single-panel config is fully compatible. Appending bindings auto-migrates to `instances` format. See `config.yml.example`.
+Gateway accepts machine bindings only. Before upgrading, assign existing nodes to a server in Panel, back up the configuration and remove legacy bindings with `xbctl bind remove-node --panel URL --node-id ID`. Bind the server by machine ID and token. See `config.yml.example`.
+
+Machine configuration and users are pushed via WSS with HTTPS fallback. Accounting reports use HTTPS. The machine agent sends server metrics over its own WSS connection. Forward WebSocket upgrades on both `/api/v2/server/machine/ws` and `/api/v2/server/machine/agent`.
 
 ## Extensions
 

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+{{$journal := eq .Template "journal"}}{{$product := eq .Template "product"}}
+{{$name := .Title}}{{if not $name}}{{if $journal}}{{$name = "岸線手記"}}{{else if $product}}{{$name = "港灣圖冊"}}{{else}}{{$name = "岸線設計室"}}{{end}}{{end}}
+<title>{{$name}}</title>
+<style>
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:2rem}
+body{margin:auto;background:#f6f4ec;color:#123e40;max-width:1360px;padding:0 5vw;font:16px/1.8 system-ui,"PingFang TC",sans-serif;overflow-wrap:anywhere}
+header,footer,nav,.bar{display:flex;align-items:center;justify-content:space-between;gap:1rem}
+header{padding:1.5rem 0;border-bottom:1px solid #18444440}header a:first-child{font:bold 1.3rem/1.45 Georgia,serif;letter-spacing:.07em}
+a{color:inherit;text-decoration:none}a:hover{text-decoration:underline;text-underline-offset:5px}nav{font-size:.9rem;white-space:nowrap;gap:2rem}
+em{font-style:normal;color:#b8542b}main{display:grid;grid-template-columns:42fr 58fr;align-items:center;gap:4%;margin:4vw 0}
+small{font:600 .74rem/1.4 ui-monospace,monospace;letter-spacing:.16em}h1,h2{font-family:"Songti TC","Noto Serif TC",serif;line-height:1.27;letter-spacing:.035em}
+h1{font-size:clamp(2.45rem,4.6vw,4.4rem);margin:.45em 0}p{max-width:32em;color:#406362;margin:.9em 0}
+.more{display:inline-block;border-bottom:1px solid;padding:.35em 0;margin-top:1em;font-weight:600}
+figure{margin:0}svg{display:block;width:100%;height:auto}figcaption{margin-top:.7rem;color:#507270;font-size:.77rem}
+section{border-top:1px solid #18444455;padding:2rem 0 3rem;display:grid;grid-template-columns:1fr 1fr 1fr;gap:4vw}
+h2{font-size:1.4rem;margin:.65em 0}section p{font-size:.94rem}footer{font-size:.85rem;padding:1.5rem 0;border-top:1px solid #18444440}
+@media(max-width:740px){main,section{grid-template-columns:1fr;gap:1.5rem}main{margin:2rem 0}nav{gap:.9rem}h1{font-size:2.65rem}header a:first-child{font-size:1.15rem}}
+</style>
+</head>
+<body id="top">
+<header><a href="#top"><em>◒</em> {{$name}}</a><nav><a href="#notes">{{if $journal}}閱讀手記{{else if $product}}圖冊內容{{else}}設計項目{{end}}</a><a href="#about">關於</a></nav></header>
+<main><div><small><em>HONG KONG</em> &nbsp; / &nbsp; {{if $journal}}FIELD NOTES{{else if $product}}PRINT SERIES{{else}}DESIGN STUDIO{{end}}</small>
+{{if $journal}}<h1>渡輪靠岸前，<br>看一會兒海。</h1><p>從尖沙咀出發，搭一班往中環的船。十分鐘的航程，剛好畫下海港從晨霧裡浮現的輪廓。</p>
+{{else if $product}}<h1>把一座海港<br>摺進書頁。</h1><p>一冊沿維多利亞港展開的手繪風景。從渡輪的木座椅到遠處的山脊，十二幅插畫連起兩岸。</p>
+{{else}}<h1>沿着海岸，<br>描繪城市。</h1><p>我們在香港做視覺設計，從街道與海港採集顏色，為書刊、品牌和公共空間製作插畫與地圖。</p>{{end}}
+<a class="more" href="#notes">{{if $journal}}往下讀{{else if $product}}翻開圖冊{{else}}看看作品{{end}}　↘</a></div>
+<figure>
+<svg viewBox="0 0 720 540" role="img" aria-label="晨光中的維多利亞港、渡輪和山脈">
+<defs>
+<linearGradient id="sky" x2="0" y2="1"><stop stop-color="#a6d3cc"/><stop offset="1" stop-color="#f6d9a7"/></linearGradient>
+<linearGradient id="sea" x2="0" y2="1"><stop stop-color="#80b6ab"/><stop offset="1" stop-color="#206365"/></linearGradient>
+<pattern id="windows" width="16" height="20" patternUnits="userSpaceOnUse"><path d="M3 5h8v11H3z" fill="#173f40"/></pattern>
+<pattern id="wave" width="102" height="32" patternUnits="userSpaceOnUse"><path d="M6 5h25m32 2h31M24 23h54" fill="none" stroke="#e9f0d9" stroke-width="2" opacity=".38"/></pattern>
+</defs>
+<path fill="url(#sky)" d="M0 0h720v347H0z"/><circle cx="509" cy="137" r="66" fill="#ee8053"/>
+<path fill="#80aaa1" d="M0 228L94 156 142 163 178 134 195 142 255 98 322 144 342 139 395 177 433 174 474 205 554 166 596 169 662 128 720 146V338H0z"/>
+<path fill="#528887" d="M0 174L80 193 128 223 162 217 195 200 251 220 288 208 365 235 436 209 482 230 550 219 603 190 681 210 720 194V340H0z"/>
+<path fill="#316568" d="M0 211h45v40h26v-19h22v-42h25v85h22v-39h40v29h20V167h25v-22h5v22h15v106h29v-63h16v-5h15v63h27v-21h23v-46h27v74h26v-27h19v-9h36v53h36v-39h31v-15h23v38h20v-67h38v55h32v-46h17v-7h18v37h38v-22h17v119H0z"/>
+<path fill="#183f45" d="M0 268h45v-12h20v27h35v-9h19v-21h29v-93l37 20v111h45v-47h19v51h72v-14h67v20h74v-28h24v22h78v-44h14v20h60v-65h21v65h61v68H0z"/>
+<path stroke="#91afa6" stroke-width="2" fill="none" d="M148 161l36 52-36 50 35 37m-35-90l36 52M151 162v-33m8 38v-38"/>
+<path fill="url(#sea)" d="M0 324h720v216H0z"/><path fill="url(#wave)" d="M0 327h720v213H0z"/>
+<path d="M0 324h720M165 366h109m138-18h134m-114 8h46m9 26h89M28 471h123m201 18h140m73-62h140" stroke="#f3dfb6" stroke-width="4"/>
+<g transform="translate(194 330)"><path d="M-42 106h371l-88 10H-55z" fill="#d9e4ce"/><path fill="#153e40" d="M0 70h322l-29 31H35z"/><path fill="#ed8d56" d="M21 90h283l-11 11H35z"/><path fill="#f8e5b8" d="M21 72V37h43V14h182v23h48v35z"/><path d="M12 39h291M56 14h199" stroke="#123f43" stroke-width="6"/><path d="M28 45h260v18H28zM72 22h166v13H72z" fill="url(#windows)"/><path stroke="#173f40" stroke-width="3" d="M150 14v-37m-12 10h25"/><path d="M151-23l32 8-32 4z" fill="#d96439"/></g>
+<path fill="none" stroke="#214e4b" stroke-width="3" d="M84 88q12-3 21 7 5-12 18-14m-1 31q9 0 15 5 7-9 16-9m-5-43q11-1 18 6 6-8 18-11"/>
+</svg><figcaption class="bar"><span>維多利亞港 · 晨渡</span><small>22°17′ N　114°10′ E</small></figcaption></figure>
+</main>
+<section id="notes">
+{{if $journal}}
+<article><small><em>01</em> / 尖沙咀</small><h2>鐘樓下的光</h2><p>石階上還有夜雨的痕跡。第一縷陽光打在紅磚上，倒影在腳邊拼成另一座小小的鐘樓。</p></article>
+<article><small><em>02</em> / 海中央</small><h2>綠色長椅</h2><p>我喜歡坐在靠窗的位置。船身輕輕一側，窗框就把遠山裁成了細長的畫幅。</p></article>
+<article><small><em>03</em> / 中環</small><h2>登岸之後</h2><p>跳板落下，身後的浪花慢慢消散。走上行人天橋再回頭，船已經載着另一群人離開了。</p></article>
+{{else if $product}}
+<article><small>01</small><h2>海岸摺頁</h2><p>橫向展開十二個畫面，從九龍的碼頭一路看到港島西面的山丘。</p></article>
+<article><small>02</small><h2>四色印刷</h2><p>海水、船身、天空與日光各有一道色版。在米色紙張上疊出海港的層次。</p></article>
+<article><small>03</small><h2>散步索引</h2><p>每幅畫背面都標明取景位置與方向，方便按圖重走海旁小徑。</p></article>
+{{else}}
+<article><small>01 / ILLUSTRATION</small><h2>海港的早晨</h2><p>以四組色塊畫出清晨天星小輪穿過薄霧的情景，為一輯城市散文作開篇插畫。</p></article>
+<article><small>02 / WAYFINDING</small><h2>九龍散步地圖</h2><p>沿街記下舊樓騎樓、招牌和街角的樹，把辨認方向的線索收進一張摺頁。</p></article>
+<article><small>03 / PRINT</small><h2>山與城之間</h2><p>一本以港島山脊線為主角的小誌，從不同高度記錄城市輪廓。</p></article>
+{{end}}
+</section>
+<footer id="about"><span>{{$name}}　·　香港{{if $journal}}城市寫生筆記{{else if $product}}插畫出版計劃{{else}}視覺設計工作室{{end}}</span><a href="#top">回到頁首 ↑</a></footer>
+</body></html>

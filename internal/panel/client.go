@@ -101,6 +101,17 @@ func (c *Client) Handshake() (*HandshakeResponse, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&hs); err != nil {
 		return nil, fmt.Errorf("decode handshake: %w", err)
 	}
+	if c.machineID > 0 && hs.WebSocket.Enabled {
+		// A handshake cannot redirect the machine credential to another host.
+		base, err := url.Parse(c.baseURL)
+		if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
+			return nil, fmt.Errorf("invalid machine endpoint")
+		}
+		base.Scheme = map[string]string{"https": "wss", "http": "ws"}[base.Scheme]
+		base.Path = strings.TrimRight(base.Path, "/") + "/api/v2/server/machine/ws"
+		base.RawQuery = ""
+		hs.WebSocket.WSURL = base.String()
+	}
 	return &hs, nil
 }
 
@@ -370,7 +381,9 @@ func (c *Client) injectAuth(m map[string]interface{}) {
 // authQuery builds URL query parameters for GET requests.
 func (c *Client) authQuery() url.Values {
 	q := url.Values{}
-	q.Set("token", c.token)
+	if c.machineID <= 0 {
+		q.Set("token", c.token)
+	}
 	if c.machineID > 0 {
 		q.Set("machine_id", strconv.Itoa(c.machineID))
 		if c.nodeID > 0 {
@@ -433,6 +446,9 @@ func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string)
 		return nil, err
 	}
 
+	if c.machineID > 0 {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	if ifNoneMatch != "" {

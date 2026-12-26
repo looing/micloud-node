@@ -80,6 +80,21 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	inbound := buildInbound(nc, users, tc)
 	if inbound != nil {
 		cfg["inbounds"] = []M{inbound}
+		if nc.XHTTPBackendPort != 0 {
+			// Keep the original tag and user list on the sole session owner.
+			// Both the REALITY fallback and the CDN gate send PROXY protocol.
+			stream := inbound["streamSettings"].(M)
+			front := M{
+				"tag": "xhttp-reality-in", "protocol": "vless", "listen": inbound["listen"], "port": nc.ServerPort,
+				"settings": M{"decryption": "none", "clients": []M{}, "fallbacks": []M{{
+					"dest": net.JoinHostPort("127.0.0.1", strconv.Itoa(nc.XHTTPBackendPort)), "xver": 1,
+				}}},
+				"streamSettings": M{"network": "raw", "security": "reality", "realitySettings": stream["realitySettings"]},
+			}
+			inbound["listen"], inbound["port"] = "127.0.0.1", nc.XHTTPBackendPort
+			inbound["streamSettings"] = M{"network": "xhttp", "xhttpSettings": stream["xhttpSettings"], "sockopt": M{"acceptProxyProtocol": true}}
+			cfg["inbounds"] = []M{inbound, front}
+		}
 	} else {
 		nlog.Core().Warn("xray: unsupported protocol, no inbound configured — node will not accept connections",
 			"protocol", nc.Protocol,

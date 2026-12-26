@@ -207,12 +207,11 @@ func printUsage() {
   xbctl list [--output text|json]
   xbctl instance list [--output text|json]
   xbctl instance get <id> [--output text|json]
-  xbctl config init --mode node|machine --panel-url URL --token-stdin [flags]
+  xbctl config init --mode machine --panel-url URL --machine-id ID --token-stdin [flags]
   xbctl config health-port [--config PATH]
   xbctl service status|start|stop|restart|enable|disable|logs
   xbctl health
-  xbctl bind add-node --panel-url URL --token TOKEN --node-id ID [--node-type TYPE] [--kernel singbox|xray]
-  xbctl bind add-machine --panel-url URL --token TOKEN --machine-id ID [--kernel singbox|xray]
+  xbctl bind add-machine --panel-url URL --token-stdin --machine-id ID [--kernel singbox|xray]
   xbctl bind remove <instance-id>
   xbctl bind remove-node --panel URL --node-id ID
   xbctl bind remove-machine --panel URL --machine-id ID
@@ -223,7 +222,6 @@ func printUsage() {
 shortcuts:
   xbctl start|stop|restart        = xbctl service start|stop|restart
   xbctl log|logs                  = xbctl service logs
-  xbctl bind-node ...             = xbctl bind add-node ...
   xbctl bind-machine ...          = xbctl bind add-machine ...
   xbctl unbind-node ...           = xbctl bind remove-node ...
   xbctl unbind-machine ...        = xbctl bind remove-machine ...`)
@@ -326,7 +324,10 @@ func runHealth() error {
 
 func runBind(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: xbctl bind <add-node|add-machine|remove-node|remove-machine> ...")
+		return errors.New("usage: xbctl bind <add-machine|remove-node|remove-machine> ...")
+	}
+	if args[0] == "add-node" {
+		return errors.New("single-node bindings are no longer supported, use bind add-machine")
 	}
 	if err := ensureRoot("bind"); err != nil {
 		return err
@@ -334,8 +335,6 @@ func runBind(args []string) error {
 	sub := args[0]
 	rest := args[1:]
 	switch sub {
-	case "add-node":
-		return runBindAdd("node", rest)
 	case "add-machine":
 		return runBindAdd("machine", rest)
 	case "remove-node":
@@ -371,7 +370,7 @@ func runBindAdd(mode string, args []string) error {
 		"--meta", defaultMetaPath,
 		"--install-root", defaultInstallRoot,
 	}
-	// Pass through remaining args (--panel-url, --token, --node-id, --machine-id, --kernel, etc.)
+	// Pass through remaining args (--panel-url, --token-stdin, --machine-id, --kernel, etc.)
 	initArgs = append(initArgs, args...)
 
 	if err := runConfigInit(initArgs); err != nil {
@@ -790,7 +789,7 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 		runCommand("systemctl", "stop", serviceName)
 		fmt.Printf("removed %d binding(s)\n", len(removed))
 		fmt.Println("All bindings removed. Service stopped.")
-		fmt.Println("Use 'xbctl bind add-node/add-machine' to add a new binding, or 'xbctl uninstall' to fully uninstall.")
+		fmt.Println("Use 'xbctl bind add-machine' to add a new binding, or 'xbctl uninstall' to fully uninstall.")
 		return nil
 	}
 
@@ -1225,8 +1224,6 @@ func runConfigInit(args []string) error {
 		metaPath       string
 		mode           string
 		panelURL       string
-		nodeID         int
-		nodeType       string
 		machineID      int
 		kernelType     string
 		healthPort     int
@@ -1271,16 +1268,8 @@ func runConfigInit(args []string) error {
 		case "--panel-url":
 			i++
 			panelURL = args[i]
-		case "--node-id":
-			i++
-			v, err := strconv.Atoi(args[i])
-			if err != nil {
-				return fmt.Errorf("invalid --node-id: %w", err)
-			}
-			nodeID = v
-		case "--node-type":
-			i++
-			nodeType = args[i]
+		case "--node-id", "--node-type":
+			return errors.New("single-node bindings are no longer supported, use --machine-id")
 		case "--machine-id":
 			i++
 			v, err := strconv.Atoi(args[i])
@@ -1320,16 +1309,13 @@ func runConfigInit(args []string) error {
 		}
 	}
 
-	if mode == "" {
-		return errors.New("--mode is required (node or machine)")
+	if mode != "machine" {
+		return errors.New("only --mode machine is supported")
 	}
 	if panelURL == "" {
 		return errors.New("--panel-url is required")
 	}
-	if mode == "node" && nodeID <= 0 {
-		return errors.New("--node-id is required for node mode")
-	}
-	if mode == "machine" && machineID <= 0 {
+	if machineID <= 0 {
 		return errors.New("--machine-id is required for machine mode")
 	}
 
@@ -1344,14 +1330,7 @@ func runConfigInit(args []string) error {
 		HealthPort: healthPort,
 	}
 
-	if mode == "machine" {
-		inst.Machine = &config.MachineConfig{MachineID: machineID}
-	} else {
-		inst.Panel.NodeID = nodeID
-		if nodeType != "" {
-			inst.Panel.NodeType = nodeType
-		}
-	}
+	inst.Machine = &config.MachineConfig{MachineID: machineID}
 
 	// Generate deterministic instance ID.
 	instanceID, err := inst.AutoInstanceID()
@@ -1367,13 +1346,8 @@ func runConfigInit(args []string) error {
 
 	// Build credential env key.
 	envKey := "INSTANCE_" + strings.ToUpper(strings.ReplaceAll(instanceID, "-", "_"))
-	if mode == "machine" {
-		envKey += "_MACHINE_TOKEN"
-		inst.Machine.TokenEnv = envKey
-	} else {
-		envKey += "_API_KEY"
-		inst.Panel.TokenEnv = envKey
-	}
+	envKey += "_MACHINE_TOKEN"
+	inst.Machine.TokenEnv = envKey
 
 	if gomemlimit != "" {
 		inst.Runtime.GoMemLimit = gomemlimit

@@ -19,6 +19,7 @@ import (
 	"github.com/looing/micloud-node/internal/kernel"
 	"github.com/looing/micloud-node/internal/model"
 	"github.com/looing/micloud-node/internal/nlog"
+	"github.com/looing/micloud-node/internal/realitysite"
 	"github.com/looing/micloud-node/internal/relay"
 	"golang.org/x/net/http/httpguts"
 )
@@ -26,6 +27,8 @@ import (
 // Gate owns the public upgrade listener. Only verified, single-request upgrades
 // reach the loopback kernel. TLS terminates here with the node's existing PEM.
 type Gate struct {
+	dual     *model.DualEntry
+	server   *http.Server
 	policy   *Policy
 	tls      *tls.Config
 	listener net.Listener
@@ -35,6 +38,11 @@ type Gate struct {
 }
 
 func Prepare(n *model.NodeSpec, cert kernel.TLSCert) (*Gate, *model.NodeSpec, error) {
+	if d, err := n.DualEntry(); err != nil {
+		return nil, n, err
+	} else if d != nil {
+		return prepareDual(n, cert, d)
+	}
 	p, err := Parse(n.NetworkSettings["realIp"])
 	if err != nil || p == nil {
 		return nil, n, err
@@ -71,8 +79,12 @@ func Prepare(n *model.NodeSpec, cert kernel.TLSCert) (*Gate, *model.NodeSpec, er
 	return g, &inner, nil
 }
 
-func (g *Gate) Start(n *model.NodeSpec) error {
-	l, err := net.Listen("tcp", net.JoinHostPort(n.ListenIP, strconv.Itoa(n.ServerPort)))
+func (g *Gate) Start(n *model.NodeSpec, site *realitysite.Site) error {
+	port := n.ServerPort
+	if g.dual != nil {
+		port = g.dual.OriginPort
+	}
+	l, err := net.Listen("tcp", net.JoinHostPort(n.ListenIP, strconv.Itoa(port)))
 	if err != nil {
 		return err
 	}
@@ -95,6 +107,10 @@ func (g *Gate) Start(n *model.NodeSpec) error {
 			}
 		})
 	}
+	if g.dual != nil {
+		g.serveDual(ctx, n.NetworkSettings["path"].(string), site)
+		return nil
+	}
 	g.wg.Go(func() {
 		for {
 			c, e := l.Accept()
@@ -115,6 +131,9 @@ func (g *Gate) Close() {
 		return
 	}
 	g.cancel()
+	if g.server != nil {
+		g.server.Close()
+	}
 	g.listener.Close()
 	g.wg.Wait()
 }

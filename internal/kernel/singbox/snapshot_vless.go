@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/looing/micloud-node/internal/kernel/singbox/mieru"
+	"github.com/looing/micloud-node/internal/kernel/singbox/shadowquic"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
@@ -28,6 +29,7 @@ func nodeContext(ctx context.Context) context.Context {
 	registry := include.InboundRegistry()
 	inbound.Register(registry, C.TypeVLESS, newSnapshotVLESS)
 	mieru.RegisterInbound(registry)
+	shadowquic.RegisterInbound(registry)
 	out := include.OutboundRegistry()
 	mieru.RegisterOutbound(out)
 	return box.Context(ctx, managedRegistry{registry}, out, include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry(), include.CertificateProviderRegistry())

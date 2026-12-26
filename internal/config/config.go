@@ -19,14 +19,14 @@ import (
 )
 
 type Config struct {
-	InstanceID string `yaml:"-"`
-	Panel   PanelConfig   `yaml:"panel"`
-	Node    NodeConfig    `yaml:"node"`
-	Kernel  KernelConfig  `yaml:"kernel"`
-	Cert    CertConfig    `yaml:"cert"`
-	Log     LogConfig     `yaml:"log"`
-	Runtime RuntimeConfig `yaml:"runtime"`
-	WS      WSConfig      `yaml:"ws"`
+	InstanceID string        `yaml:"-"`
+	Panel      PanelConfig   `yaml:"panel"`
+	Node       NodeConfig    `yaml:"node"`
+	Kernel     KernelConfig  `yaml:"kernel"`
+	Cert       CertConfig    `yaml:"cert"`
+	Log        LogConfig     `yaml:"log"`
+	Runtime    RuntimeConfig `yaml:"runtime"`
+	WS         WSConfig      `yaml:"ws"`
 	// Standalone enables a local-only node that never contacts the panel.
 	Standalone *StandaloneConfig `yaml:"standalone,omitempty"`
 	// HealthPort enables a lightweight HTTP health-check endpoint on the
@@ -176,6 +176,9 @@ type CertConfig struct {
 	// The values are written to CertDir and then referenced as files by the kernel.
 	CertContent string `yaml:"cert_content,omitempty"`
 	KeyContent  string `yaml:"key_content,omitempty"`
+	// Dedicated REALITY website material belongs to the panel snapshot only.
+	SiteCertContent string `yaml:"-"`
+	SiteKeyContent  string `yaml:"-"`
 }
 
 type LogConfig struct {
@@ -798,6 +801,11 @@ func (c *Config) ExpandMachineNode(nodeID int, nodeType string) *Config {
 	nodeCfg.Nodes = nil
 	nodeCfg.Panel.NodeID = nodeID
 	nodeCfg.Panel.NodeType = nodeType
+	// ShadowQUIC is provided by the local sing-box inbound registry, even
+	// on a machine whose default kernel is Xray.
+	if nodeType == "shadowquic" {
+		nodeCfg.Kernel.Type = "singbox"
+	}
 	nodeCfg.Panel.Token = c.Machine.Token
 	nodeCfg.Panel.MachineID = c.Machine.MachineID
 

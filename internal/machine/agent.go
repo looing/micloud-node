@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/gorilla/websocket"
 	"github.com/looing/micloud-node/internal/nlog"
+	"github.com/looing/micloud-node/internal/service"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/host"
@@ -20,27 +21,28 @@ import (
 )
 
 type Sample struct {
-	ProbeSummary  string  `json:"probeSummary,omitempty"`
-	CPU           float64 `json:"cpu"`
-	CpuCores      int     `json:"cpuCores"`
-	LoadOne       float64 `json:"loadOne"`
-	MemTotal      int64   `json:"memTotal"`
-	MemUsed       int64   `json:"memUsed"`
-	SwapTotal     int64   `json:"swapTotal"`
-	SwapUsed      int64   `json:"swapUsed"`
-	DiskTotal     int64   `json:"diskTotal"`
-	DiskUsed      int64   `json:"diskUsed"`
-	NetInSpeed    float64 `json:"netInSpeed"`
-	NetOutSpeed   float64 `json:"netOutSpeed"`
-	NetIn         int64   `json:"netIn"`
-	NetOut        int64   `json:"netOut"`
-	Uptime        int64   `json:"uptime"`
-	OsId          string  `json:"osId"`
-	OsVersion     string  `json:"osVersion"`
-	Arch          string  `json:"arch"`
-	KernelVersion string  `json:"kernelVersion"`
-	CpuModel      string  `json:"cpuModel"`
-	AgentVersion  string  `json:"agentVersion"`
+	Runtime       *runtimeReport `json:"runtime,omitempty"`
+	ProbeSummary  string         `json:"probeSummary,omitempty"`
+	CPU           float64        `json:"cpu"`
+	CpuCores      int            `json:"cpuCores"`
+	LoadOne       float64        `json:"loadOne"`
+	MemTotal      int64          `json:"memTotal"`
+	MemUsed       int64          `json:"memUsed"`
+	SwapTotal     int64          `json:"swapTotal"`
+	SwapUsed      int64          `json:"swapUsed"`
+	DiskTotal     int64          `json:"diskTotal"`
+	DiskUsed      int64          `json:"diskUsed"`
+	NetInSpeed    float64        `json:"netInSpeed"`
+	NetOutSpeed   float64        `json:"netOutSpeed"`
+	NetIn         int64          `json:"netIn"`
+	NetOut        int64          `json:"netOut"`
+	Uptime        int64          `json:"uptime"`
+	OsId          string         `json:"osId"`
+	OsVersion     string         `json:"osVersion"`
+	Arch          string         `json:"arch"`
+	KernelVersion string         `json:"kernelVersion"`
+	CpuModel      string         `json:"cpuModel"`
+	AgentVersion  string         `json:"agentVersion"`
 }
 
 type sampler struct {
@@ -215,6 +217,7 @@ func (o *Orchestrator) stream(ctx context.Context, target, token string, m *samp
 		if err != nil {
 			return err
 		}
+		s.Runtime = o.listenerReport()
 		c.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		frame := struct {
 			Sample
@@ -235,4 +238,36 @@ func (o *Orchestrator) stream(ctx context.Context, target, token string, m *samp
 		case <-tick.C:
 		}
 	}
+}
+
+type runtimeReport struct {
+	Checked int64              `json:"checkedAt"`
+	Nodes   []service.Listener `json:"nodes"`
+	Details struct {
+		Sessions map[int]int   `json:"sessions"`
+		Applied  map[int]int64 `json:"applied"`
+	} `json:"details"`
+}
+
+func (o *Orchestrator) listenerReport() *runtimeReport {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(o.nodes) > 512 {
+		return nil
+	}
+	r := &runtimeReport{Checked: time.Now().UnixMilli(), Nodes: make([]service.Listener, 0, len(o.nodes))}
+	r.Details.Sessions = make(map[int]int)
+	r.Details.Applied = make(map[int]int64)
+	for id, h := range o.nodes {
+		if h.svc == nil {
+			continue
+		}
+		if live, sessions, running := h.svc.LiveListener(); running {
+			live.ID = id
+			r.Nodes = append(r.Nodes, live)
+			r.Details.Sessions[id] = sessions
+			r.Details.Applied[id] = live.Applied
+		}
+	}
+	return r
 }

@@ -81,7 +81,7 @@ func (s *SingBox) Capabilities() kernel.Capabilities {
 func (s *SingBox) Protocols() []string {
 	return []string{
 		"vmess", "vless", "trojan", "shadowsocks",
-		"hysteria", "hysteria2", "tuic", "naive", "socks", "http", "anytls", "mieru",
+		"hysteria", "hysteria2", "tuic", "naive", "socks", "http", "anytls", "mieru", "shadowquic",
 	}
 }
 
@@ -473,6 +473,16 @@ func (s *SingBox) applyInboundUsersLocked(users []model.UserSpec) bool {
 			return false
 		}
 		err = v.UpdateUsers(tuicUsers(users))
+	case "shadowquic":
+		v, ok := existing.(userUpdater[string])
+		if !ok {
+			return false
+		}
+		ids := make([]string, 0, len(users))
+		for _, u := range users {
+			ids = append(ids, u.UUID)
+		}
+		err = v.UpdateUsers(ids)
 	case "anytls":
 		v, ok := existing.(userUpdater[option.AnyTLSUser])
 		if !ok {

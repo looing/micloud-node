@@ -104,7 +104,8 @@ type GroupRoute struct {
 
 // NodeConfig is the response from GET /api/v1/server/UniProxy/config
 type NodeConfig struct {
-	GroupRoutes []GroupRoute `json:"group_routes,omitempty"`
+	ConfigRevision uint32       `json:"config_revision,omitempty"`
+	GroupRoutes    []GroupRoute `json:"group_routes,omitempty"`
 	// NodeID is populated in machine-mode WS events for routing.
 	NodeID          int                    `json:"node_id,omitempty"`
 	Protocol        string                 `json:"protocol"`
@@ -203,16 +204,18 @@ type BrutalConfig struct {
 // The panel may send the mode field as either "cert_mode" or "mode";
 // a custom UnmarshalJSON handles both.
 type CertConfig struct {
-	CertMode    string            `json:"cert_mode"`    // none, dns, http, self, file, content
-	Domain      string            `json:"domain"`       // Certificate domain
-	Email       string            `json:"email"`        // ACME email
-	DNSProvider string            `json:"dns_provider"` // dns mode: cloudflare, alidns, etc.
-	DNSEnv      map[string]string `json:"dns_env"`      // Provider-specific API keys/tokens
-	HTTPPort    int               `json:"http_port"`    // ACME HTTP-01 local port (default 80)
-	CertFile    string            `json:"cert_file"`    // file mode: path to cert file
-	KeyFile     string            `json:"key_file"`     // file mode: path to key file
-	CertContent string            `json:"cert_content"` // content mode: certificate raw string
-	KeyContent  string            `json:"key_content"`  // content mode: private key raw string
+	CertMode        string            `json:"cert_mode"`    // none, dns, http, self, file, content
+	Domain          string            `json:"domain"`       // Certificate domain
+	Email           string            `json:"email"`        // ACME email
+	DNSProvider     string            `json:"dns_provider"` // dns mode: cloudflare, alidns, etc.
+	DNSEnv          map[string]string `json:"dns_env"`      // Provider-specific API keys/tokens
+	HTTPPort        int               `json:"http_port"`    // ACME HTTP-01 local port (default 80)
+	CertFile        string            `json:"cert_file"`    // file mode: path to cert file
+	KeyFile         string            `json:"key_file"`     // file mode: path to key file
+	CertContent     string            `json:"cert_content"` // content mode: certificate raw string
+	KeyContent      string            `json:"key_content"`  // content mode: private key raw string
+	SiteCertContent string            `json:"site_cert_content,omitempty"`
+	SiteKeyContent  string            `json:"site_key_content,omitempty"`
 }
 
 func (c *CertConfig) UnmarshalJSON(data []byte) error {

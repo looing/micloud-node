@@ -26,7 +26,7 @@ INSTALLER_COPY_PATH="${INSTALL_ROOT}/install.sh"
 CLI_BINARY_SOURCE=""
 DEFAULT_HEALTH_PORT=65530
 DEFAULT_KERNEL="singbox"
-DEFAULT_MODE="node"
+DEFAULT_MODE="machine"
 DEFAULT_ACTION="install"
 DEFAULT_RELEASE_VERSION="latest"
 DEFAULT_LOG_LEVEL="info"
@@ -173,23 +173,14 @@ usage() {
     status       Show current installation status
     help         Show this help
 
-  MODES (auto-detected from --node-id or --machine-id if omitted):
-    --mode node      Panel single-node mode (default)
-    --mode machine   Panel machine mode
-
-  REQUIRED FOR NODE MODE:
-    --panel, -a      Panel URL
-    --token-stdin    Read the token from one line on stdin
-    --token, -t      Panel server token
-    --node-id, -n    Node ID
-
-  REQUIRED FOR MACHINE MODE:
-    --panel, -a       Panel URL
+  MACHINE MODE:
+    --mode machine    Only supported Gateway mode (default)
+    --panel, -a       Gateway URL
+    --token-stdin     Read the machine token from one line on stdin
     --token, -t       Machine token
     --machine-id      Machine ID
 
   OPTIONAL:
-    --node-type, -T     Explicit node type for node mode
     --kernel, -k        singbox or xray (default: singbox)
     --version           Release version or latest (default: latest)
     --binary            Use a local miCloud Node binary path instead of downloading
@@ -202,8 +193,7 @@ usage() {
     --yes, -y           Non-interactive confirmation for destructive operations
 
   EXAMPLES:
-    sudo bash install.sh --panel https://panel.example.com --token TOKEN --node-id 1
-    sudo bash install.sh --panel https://panel.example.com --token TOKEN --machine-id 1
+    sudo bash install.sh --panel https://gateway.example.com --token TOKEN --machine-id 1
     sudo bash install.sh upgrade
     sudo bash install.sh uninstall --purge --yes
 
@@ -307,17 +297,13 @@ parse_args() {
         *) ;;
     esac
 
-    # Auto-detect mode from arguments when --mode is not specified.
-    if [ -z "$MODE" ]; then
-        if [ -n "$MACHINE_ID" ]; then
-            MODE="machine"
-        else
-            MODE="node"
-        fi
+    MODE="${MODE:-$DEFAULT_MODE}"
+    if [ -n "$NODE_ID" ] || [ -n "$NODE_TYPE" ]; then
+        log_error "Single-node bindings are no longer supported. Use --machine-id and the server token."
+        exit 1
     fi
-
     case "$MODE" in
-        node|machine) ;;
+        machine) ;;
         *)
             log_error "Unsupported mode: $MODE"
             usage
@@ -440,14 +426,7 @@ validate_install_request() {
             exit 1
             ;;
     esac
-    case "$MODE" in
-        node)
-            validate_positive_int "Node ID" "$NODE_ID"
-            ;;
-        machine)
-            validate_positive_int "Machine ID" "$MACHINE_ID"
-            ;;
-    esac
+    validate_positive_int "Machine ID" "$MACHINE_ID"
 }
 
 detect_current_state() {
@@ -580,14 +559,7 @@ render_config() {
     if [ -f "$CREDENTIALS_FILE" ]; then
         init_args+=(--credentials-in "$CREDENTIALS_FILE")
     fi
-    if [ "$MODE" = "machine" ]; then
-        init_args+=(--machine-id "$MACHINE_ID")
-    else
-        init_args+=(--node-id "$NODE_ID")
-        if [ -n "$NODE_TYPE" ]; then
-            init_args+=(--node-type "$NODE_TYPE")
-        fi
-    fi
+    init_args+=(--machine-id "$MACHINE_ID")
     if [ -n "$RUNTIME_GOMEMLIMIT" ]; then
         init_args+=(--gomemlimit "$RUNTIME_GOMEMLIMIT")
     fi

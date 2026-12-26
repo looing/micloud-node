@@ -27,7 +27,7 @@ func TestCDNSource(t *testing.T) {
 					n.Network = transport
 					n.Protocol = protocol
 					n.NetworkSettings = map[string]any{"path": "/echo", "realIp": map[string]any{"mode": "custom", "header": "X-Real-IP", "trusted": "127.0.0.2/32"}}
-					if err := s.configureInbound(&n, s.lastUsers, cert, true); err != nil {
+					if err := s.configureInbound(t.Context(), &n, s.lastUsers, cert, true); err != nil {
 						t.Fatal(err)
 					}
 					defer s.stopKernel()

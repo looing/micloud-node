@@ -27,13 +27,14 @@ import (
 	"github.com/looing/micloud-node/internal/kernel/xray"
 	"github.com/looing/micloud-node/internal/limiter"
 	"github.com/looing/micloud-node/internal/model"
-	"github.com/looing/micloud-node/internal/monitor"
 	"github.com/looing/micloud-node/internal/nlog"
 	"github.com/looing/micloud-node/internal/panel"
+	"github.com/looing/micloud-node/internal/realitysite"
 	"github.com/looing/micloud-node/internal/tracker"
 )
 
 type Service struct {
+	listener   atomic.Pointer[Listener]
 	billingMu  sync.Mutex
 	retry      *controlplane.ReportPayload
 	ruleSource *geodata.GroupSource
@@ -44,6 +45,7 @@ type Service struct {
 	sink         controlplane.Sink
 	kernel       kernel.Kernel
 	gate         *cdn.Gate
+	site         *realitysite.Site
 	tracker      *tracker.Tracker
 	limiter      *limiter.Limiter
 	speedTracker *limiter.SpeedTracker
@@ -251,7 +253,7 @@ func (s *Service) Run(ctx context.Context) error {
 			if result.spec != s.lastConfig || result.hash == "" || result.hash == s.ruleHash {
 				continue
 			}
-			if len(s.lastUsers) == 0 || s.startKernel(s.lastConfig, s.lastUsers) {
+			if len(s.lastUsers) == 0 || s.startKernel(ctx, s.lastConfig, s.lastUsers) {
 				s.ruleHash = result.hash
 				nlog.Core().Info("group rules updated")
 			}
@@ -358,7 +360,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	}
 
 	s.applyRemoteOverrides(ctx, bootstrap.Config)
-	if !s.startKernel(bootstrap.Config, bootstrap.Users) {
+	if !s.startKernel(ctx, bootstrap.Config, bootstrap.Users) {
 		return fmt.Errorf("start kernel")
 	}
 	s.markMailboxReadyAndDrain(ctx)
@@ -478,8 +480,7 @@ func (s *Service) requestWSResync(ctx context.Context, reason string) {
 }
 
 func (s *Service) wsMetrics() map[string]interface{} {
-	status := monitor.Collect()
-	m := s.buildMetrics(status)
+	m := s.buildMetrics()
 	m["kernel_status"] = s.kernel.IsRunning()
 	return m
 }
@@ -594,6 +595,9 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
 			return
 		}
+		if s.updateWebsite(event.Config, newConfigHash) {
+			return
+		}
 		// Initialize nodeLog on first config
 		if s.nodeLog == nil {
 			s.nodeLog = nlog.ForNode(event.Config.Protocol, event.Config.ServerPort)
@@ -702,7 +706,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		if err := s.prepareConfig(ctx, result.config); err != nil {
 			nlog.Core().Warn("runtime config validation failed", "error", err)
 			result.config = nil
-		} else {
+		} else if result.certChanged || !s.updateWebsite(result.config, result.configHash) {
 			configChanged = true
 			// Initialize or update node logger
 			if s.nodeLog == nil {
@@ -780,13 +784,14 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 
 // startKernel starts (or restarts) the kernel with the given config/users and
 // records the successfully applied state. Returns false on error.
-func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
-	if err := s.configureInbound(nc, users, s.cert.TLSCert(), false); err != nil {
+func (s *Service) startKernel(ctx context.Context, nc *model.NodeSpec, users []model.UserSpec) bool {
+	if err := s.configureInbound(ctx, nc, users, s.cert.TLSCert(), false); err != nil {
 		nlog.Core().Error("failed to start kernel", "error", err)
 		return false
 	}
 
 	s.appliedState.Config = nc
+	s.markListening(nc)
 	s.appliedState.Users = users
 
 	// Initialize node logger on first successful start
@@ -803,12 +808,12 @@ func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
 
 // ensureRunning starts the kernel if it is not running and there are users +
 // config available. Returns true if the kernel is running afterwards.
-func (s *Service) ensureRunning() bool {
+func (s *Service) ensureRunning(ctx context.Context) bool {
 	if s.kernel.IsRunning() {
 		return true
 	}
 	if len(s.lastUsers) > 0 && s.lastConfig != nil {
-		return s.startKernel(s.lastConfig, s.lastUsers)
+		return s.startKernel(ctx, s.lastConfig, s.lastUsers)
 	}
 	return false
 }
@@ -820,12 +825,12 @@ func (s *Service) ensureRunning() bool {
 func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, newHash string) {
 	if s.lastConfig.HasGroupRoutes() && !s.kernel.IsRunning() && len(users) > 0 {
 		prev, hash := s.prepareUserState(users, newHash)
-		if !s.startKernel(s.lastConfig, users) {
+		if !s.startKernel(ctx, s.lastConfig, users) {
 			s.restoreUserState(prev, hash)
 		}
 		return
 	}
-	if !s.ensureRunning() {
+	if !s.ensureRunning(ctx) {
 		return
 	}
 
@@ -837,7 +842,7 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 	added, removed, err := s.kernel.UpdateUsers(users)
 	if err != nil {
 		nlog.Core().Warn(fmt.Sprintf("UpdateUsers failed, restarting kernel: %v", err))
-		if !s.startKernel(s.lastConfig, users) {
+		if !s.startKernel(ctx, s.lastConfig, users) {
 			s.restoreUserState(prevUsers, prevHash)
 		}
 		return
@@ -862,7 +867,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			return
 		}
 
-		if !s.ensureRunning() {
+		if !s.ensureRunning(ctx) {
 			return
 		}
 
@@ -987,8 +992,9 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 	// If config changed, delegate to kernel.Reload. The kernel implementation
 	// decides whether to hot-swap users, reconstruct inbounds, or restart itself.
 	if s.kernel.IsRunning() {
-		if err := s.configureInbound(s.lastConfig, s.lastUsers, s.cert.TLSCert(), true); err == nil {
+		if err := s.configureInbound(ctx, s.lastConfig, s.lastUsers, s.cert.TLSCert(), true); err == nil {
 			s.appliedState.Config = s.lastConfig
+			s.markListening(s.lastConfig)
 			s.appliedState.Users = s.lastUsers
 			if s.nodeLog != nil {
 				s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
@@ -998,7 +1004,7 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 			nlog.Core().Warn(fmt.Sprintf("reload failed, restarting: %v", err))
 		}
 	}
-	if !s.startKernel(s.lastConfig, s.lastUsers) {
+	if !s.startKernel(ctx, s.lastConfig, s.lastUsers) {
 		// A failed snapshot must remain eligible for the next push or poll.
 		s.lastConfigHash = ""
 		if s.appliedState.Config != nil && s.kernel.IsRunning() {
@@ -1099,8 +1105,7 @@ func (s *Service) pushReportAsync() {
 	traffic, via := s.tracker.FlushBilling()
 	aliveIPs := s.tracker.FlushAliveIPs()
 	online := s.tracker.CurrentOnline()
-	status := monitor.Collect()
-	metrics := s.buildMetrics(status)
+	metrics := s.buildMetrics()
 	metrics["kernel_status"] = s.kernel.IsRunning()
 
 	done := make(chan struct{})
@@ -1140,75 +1145,21 @@ func (s *Service) pushReportSync() {
 	traffic, via := s.tracker.FlushBilling()
 	aliveIPs := s.tracker.FlushAliveIPs()
 	online := s.tracker.CurrentOnline()
-	status := monitor.Collect()
-	metrics := s.buildMetrics(status)
-	metrics["kernel_status"] = s.kernel.IsRunning()
+	metrics := s.buildMetrics()
+	metrics["kernel_status"] = false
+	online = map[int]int{}
 
 	if err := s.sendBilling(controlplane.ReportPayload{Traffic: traffic, Via: via, Alive: aliveIPs, Online: online, Metrics: metrics}); err != nil {
 		nlog.Core().Warn("failed to push final report", "error", err)
 	}
 }
 
-// buildMetrics aggregates node-level metrics to be reported to the panel.
-// This includes active connections, GC stats, API call stats,
-// WebSocket status, and limiter hit counts.
-func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
-	s.metricsMu.RLock()
-	lastUsers := s.lastUsers
-	wsClient := s.wsClient
-	s.metricsMu.RUnlock()
-
-	m := make(map[string]interface{})
-	online := s.tracker.CurrentOnline()
-
-	m["uptime"] = status.Uptime
-	m["goroutines"] = status.Goroutines
-
-	// Active connections (last measured during tracker.Process()).
-	m["active_connections"] = s.tracker.ActiveConnections()
-	m["total_connections"] = s.tracker.TotalConnections()
-	m["active_users"] = len(online)
-	m["total_users"] = len(lastUsers)
-
-	// Speed
-	m["inbound_speed"] = s.tracker.InboundSpeed()
-	m["outbound_speed"] = s.tracker.OutboundSpeed()
-
-	// Speed Limiter metrics
-	m["speed_limiter"] = map[string]interface{}{
-		"has_limits":    s.speedTracker.HasLimits(),
-		"limited_users": s.speedTracker.LimitedUserCount(),
+// Host statistics are sampled once by the machine agent.
+func (s *Service) buildMetrics() map[string]interface{} {
+	return map[string]interface{}{
+		"active_users":       len(s.tracker.CurrentOnline()),
+		"active_connections": s.tracker.ActiveConnections(),
 	}
-
-	// GC metrics.
-	m["gc"] = map[string]interface{}{
-		"num_gc":        status.NumGC,
-		"last_pause_ms": status.LastPauseMS,
-	}
-
-	// API metrics.
-	api := s.source.Metrics()
-	m["api"] = map[string]interface{}{
-		"success": api.Success,
-		"failure": api.Failure,
-	}
-
-	// WebSocket status.
-	wsEnabled := wsClient != nil
-	wsConnected := wsEnabled && wsClient.IsConnected()
-	m["ws"] = map[string]interface{}{
-		"enabled":   wsEnabled,
-		"connected": wsConnected,
-	}
-
-	// Limiter metrics.
-	lm := s.limiter.SnapshotMetrics()
-	m["limits"] = map[string]interface{}{
-		"device_limit_events": lm.DeviceLimitEvents,
-		"speed_limited_users": s.speedTracker.LimitedUserCount(),
-	}
-
-	return m
 }
 
 // computeConfigHash returns a deterministic hash of the node config.
@@ -1338,6 +1289,9 @@ func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model
 	if !containsString(kcfgSupported, spec.Protocol) {
 		return fmt.Errorf("protocol %q is not supported by kernel %q", spec.Protocol, cfg.Kernel.Type)
 	}
+	if _, err := spec.LocalSite(); err != nil {
+		return err
+	}
 	if err := validateTLSRequirements(spec, tls, cfgKernelType(cfg)); err != nil {
 		return err
 	}
@@ -1448,7 +1402,7 @@ func customConfigEntries(value any) []map[string]any {
 }
 
 func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert, kernelType string) error {
-	needsCert := false
+	needsCert := spec.NetworkSettings["dualEntry"] != nil
 	switch spec.Protocol {
 	case "hysteria", "hysteria2", "tuic", "anytls":
 		needsCert = true

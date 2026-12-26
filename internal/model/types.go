@@ -3,6 +3,9 @@ package model
 import "github.com/looing/micloud-node/internal/config"
 
 type NodeSpec struct {
+	ConfigRevision uint32
+	// Set by cdn.Prepare only. The public port stays on the REALITY listener.
+	XHTTPBackendPort int `json:"-"`
 	// Set only on the in-process loopback hop after origin TLS termination.
 	OriginTLS       bool `json:"-"`
 	GroupRoutes     []GroupRoute

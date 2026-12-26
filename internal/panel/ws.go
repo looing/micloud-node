@@ -5,13 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/looing/micloud-node/internal/nlog"
 	"github.com/gorilla/websocket"
+	"github.com/looing/micloud-node/internal/nlog"
 )
 
 // WSEvent types
@@ -110,6 +112,7 @@ type WSClient struct {
 
 	// writeCh allows sending messages from outside the connect loop.
 	// It is set in connect() and cleared on disconnect.
+	writeMu sync.RWMutex
 	writeCh chan wsMessage
 }
 
@@ -202,20 +205,22 @@ func (w *WSClient) connect(ctx context.Context) error {
 		return fmt.Errorf("parse ws url: %w", err)
 	}
 	q := u.Query()
-	q.Set("token", w.token)
+	header := http.Header{}
 	if w.cfg.MachineID > 0 {
+		header.Set("Authorization", "Bearer "+w.token)
 		q.Set("machine_id", strconv.Itoa(w.cfg.MachineID))
 	} else {
+		q.Set("token", w.token)
 		q.Set("node_id", strconv.Itoa(w.nodeID))
 	}
 	u.RawQuery = q.Encode()
 
-	nlog.Core().Debug("ws connecting", "url", u.String())
+	nlog.Core().Debug("ws connecting", "host", u.Host)
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: w.cfg.HandshakeTimeout,
 	}
-	conn, _, err := dialer.DialContext(ctx, u.String(), nil)
+	conn, _, err := dialer.DialContext(ctx, u.String(), header)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
@@ -224,11 +229,12 @@ func (w *WSClient) connect(ctx context.Context) error {
 	conn.SetReadLimit(10 << 20) // 10MB max message size
 
 	// Read first message — expect auth.success or error
+	conn.SetReadDeadline(time.Now().Add(w.cfg.HandshakeTimeout))
 	var firstMsg wsMessage
 	if err := conn.ReadJSON(&firstMsg); err != nil {
 		return fmt.Errorf("read auth response: %w", err)
 	}
-	nlog.Core().Debug("ws recv", "event", firstMsg.Event, "data", string(firstMsg.Data))
+	nlog.Core().Debug("ws recv", "event", firstMsg.Event)
 
 	if firstMsg.Event == "error" {
 		var errData struct {
@@ -258,14 +264,17 @@ func (w *WSClient) connect(ctx context.Context) error {
 
 	// writeCh decouples data collection from network I/O.
 	writeCh := make(chan wsMessage, 16)
+	w.writeMu.Lock()
 	w.writeCh = writeCh
-	defer func() { w.writeCh = nil }()
+	w.writeMu.Unlock()
+	defer func() { w.writeMu.Lock(); w.writeCh = nil; w.writeMu.Unlock() }()
 
 	errCh := make(chan error, 1)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for {
+			conn.SetReadDeadline(time.Now().Add(55 * time.Second))
 			var msg wsMessage
 			if err := conn.ReadJSON(&msg); err != nil {
 				select {
@@ -274,7 +283,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 				}
 				return
 			}
-			nlog.Core().Debug("ws recv", "event", msg.Event, "data", string(msg.Data))
+			nlog.Core().Debug("ws recv", "event", msg.Event)
 			w.handleMessage(msg)
 			if msg.Event == "ping" {
 				select {
@@ -292,6 +301,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			conn.WriteMessage(websocket.CloseMessage,
 				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+			conn.Close()
 			<-done
 			return nil
 
@@ -316,7 +326,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 
 		case msg := <-writeCh:
 			// Perform the actual network write asynchronously in this loop.
-			nlog.Core().Debug("ws send", "event", msg.Event, "data", string(msg.Data))
+			nlog.Core().Debug("ws send", "event", msg.Event)
 			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := conn.WriteJSON(msg); err != nil {
 				return fmt.Errorf("write: %w", err)
@@ -393,8 +403,8 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 			nlog.Core().Warn("ws: cannot decode users payload", "error", err)
 			return
 		}
-		if len(p.Users) == 0 {
-			nlog.Core().Warn("ws: users payload empty")
+		if p.Users == nil {
+			nlog.Core().Warn("ws: users payload missing")
 			return
 		}
 		event.Users = p.Users
@@ -471,6 +481,8 @@ func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string)
 		Timestamp: time.Now().Unix(),
 	}
 
+	w.writeMu.RLock()
+	defer w.writeMu.RUnlock()
 	select {
 	case w.writeCh <- msg:
 	default:
@@ -492,6 +504,8 @@ func (w *WSClient) SendNodeStatus(nodeID int, stats map[string]interface{}) {
 		Data:      data,
 		Timestamp: time.Now().Unix(),
 	}
+	w.writeMu.RLock()
+	defer w.writeMu.RUnlock()
 	select {
 	case w.writeCh <- msg:
 	default:
@@ -511,6 +525,8 @@ func (w *WSClient) SendRaw(event string, data json.RawMessage) {
 		Timestamp: time.Now().Unix(),
 	}
 
+	w.writeMu.RLock()
+	defer w.writeMu.RUnlock()
 	select {
 	case w.writeCh <- msg:
 	default:

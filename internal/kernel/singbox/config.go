@@ -596,6 +596,16 @@ func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert)
 		return buildSocks(base, users)
 	case "http":
 		return buildHTTP(base, nc, users, tc)
+	case "shadowquic":
+		base["type"] = "shadowquic"
+		base["server_name"] = nc.ServerName
+		base["upstream"] = nc.Host
+		list := make([]string, 0, len(users))
+		for _, u := range users {
+			list = append(list, u.UUID)
+		}
+		base["users"] = list
+		return base
 	case "mieru":
 		return buildMieru(base, nc, users)
 	default:

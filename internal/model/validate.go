@@ -21,6 +21,15 @@ func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
 		return fmt.Errorf("normalize kernel type: %w", err)
 	}
 
+	if n.Protocol == "shadowquic" && kernelType != "singbox" {
+		return fmt.Errorf("shadowquic requires sing-box kernel")
+	}
+	if _, err := n.LocalSite(); err != nil {
+		return err
+	}
+	if _, err := n.DualEntry(); err != nil {
+		return err
+	}
 	additionalOutboundSources, err := collectAdditionalOutboundTagSources(kcfg.CustomConfig, kcfg.CustomOutbound, kernelType)
 	if err != nil {
 		return fmt.Errorf("collect additional outbound tags: %w", err)
@@ -80,7 +89,7 @@ func validateTransportKernel(network, kernelType string) error {
 // This is used in machine mode to auto-switch kernel per node.
 func ResolveKernelForTransport(network, configuredKernel string) string {
 	net := strings.ToLower(strings.TrimSpace(network))
-	if configuredKernel == "singbox" && singboxUnsupportedTransports[net] {
+	if (configuredKernel == "singbox" || configuredKernel == "sing-box") && singboxUnsupportedTransports[net] {
 		return "xray"
 	}
 	return configuredKernel

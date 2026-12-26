@@ -6,7 +6,6 @@ import (
 
 	"github.com/looing/micloud-node/internal/config"
 	"github.com/looing/micloud-node/internal/model"
-	"github.com/looing/micloud-node/internal/nlog"
 	"github.com/looing/micloud-node/internal/panel"
 )
 
@@ -15,9 +14,10 @@ import (
 // with machine-level auth; WS events are delivered via an externally-managed
 // PushClient supplied by the machine WS mux.
 type MachinePanelControlPlane struct {
-	client *panel.Client
-	kcfg   config.KernelConfig
-	push   PushClient // virtual push client from WS mux (may be nil)
+	client        *panel.Client
+	initialConfig *panel.NodeConfig
+	kcfg          config.KernelConfig
+	push          PushClient // virtual push client from WS mux (may be nil)
 
 	registerFn func(statuses chan<- StatusChange) *NodeMailbox
 }
@@ -45,29 +45,27 @@ func (p *MachinePanelControlPlane) SupportsDiscovery() bool     { return false }
 func (p *MachinePanelControlPlane) SupportsReporting() bool     { return true }
 func (p *MachinePanelControlPlane) SupportsDeviceReports() bool { return p.push != nil }
 
+// SetInitialConfig reuses the snapshot fetched for kernel selection before Run.
+func (p *MachinePanelControlPlane) SetInitialConfig(cfg *panel.NodeConfig) {
+	p.initialConfig = cfg
+}
+
 func (p *MachinePanelControlPlane) Initial(
 	ctx context.Context,
 	metricsFn func() map[string]interface{},
 	events chan<- Event,
 	statuses chan<- StatusChange,
 ) (Bootstrap, error) {
-	// In machine mode the orchestrator handles the shared WS handshake, but each
-	// node service still needs one initial REST snapshot so newly discovered nodes
-	// can start immediately instead of waiting for a subsequent WS full-sync.
-	hs, err := p.client.Handshake()
-	if err != nil {
-		nlog.Core().Debug("machine node handshake skipped, using REST", "error", err)
-	}
-
+	// Handshake and reporting intervals are shared by the machine.
 	bootstrap := Bootstrap{}
-	if hs != nil {
-		bootstrap.PushInterval = hs.Settings.PushInterval
-		bootstrap.PullInterval = hs.Settings.PullInterval
-	}
-
-	configSnapshot, err := p.client.GetConfig()
-	if err != nil {
-		return Bootstrap{}, fmt.Errorf("machine initial config: %w", err)
+	configSnapshot := p.initialConfig
+	p.initialConfig = nil
+	if configSnapshot == nil {
+		var err error
+		configSnapshot, err = p.client.GetConfig()
+		if err != nil {
+			return Bootstrap{}, fmt.Errorf("machine initial config: %w", err)
+		}
 	}
 	if configSnapshot == nil {
 		return Bootstrap{}, fmt.Errorf("machine initial config is nil")
