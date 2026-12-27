@@ -353,13 +353,14 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		"users", len(bootstrap.Users),
 	)
 
+	// User-only updates may start the kernel without another config event.
+	s.applyRemoteOverrides(ctx, bootstrap.Config)
 	if len(bootstrap.Users) == 0 {
 		nlog.Core().Warn("no users, kernel will not start until users are available")
 		s.markMailboxReadyAndDrain(ctx)
 		return nil
 	}
 
-	s.applyRemoteOverrides(ctx, bootstrap.Config)
 	if !s.startKernel(ctx, bootstrap.Config, bootstrap.Users) {
 		return fmt.Errorf("start kernel")
 	}
@@ -761,7 +762,8 @@ func (s *Service) prepareUserState(users []model.UserSpec, newHash string) (prev
 	s.speedTracker.UpdateBuckets()
 
 	s.metricsMu.Lock()
-	s.lastUsers = append([]model.UserSpec(nil), users...)
+	// The machine mailbox distinguishes a known empty baseline from no snapshot.
+	s.lastUsers = append([]model.UserSpec{}, users...)
 	s.metricsMu.Unlock()
 	if newHash == "" {
 		newHash = computeUserHash(users)
@@ -806,35 +808,20 @@ func (s *Service) startKernel(ctx context.Context, nc *model.NodeSpec, users []m
 	return true
 }
 
-// ensureRunning starts the kernel if it is not running and there are users +
-// config available. Returns true if the kernel is running afterwards.
-func (s *Service) ensureRunning(ctx context.Context) bool {
-	if s.kernel.IsRunning() {
-		return true
-	}
-	if len(s.lastUsers) > 0 && s.lastConfig != nil {
-		return s.startKernel(ctx, s.lastConfig, s.lastUsers)
-	}
-	return false
-}
-
 // ─── User update entry points ───────────────────────────────────────────────
 
 // applyUserUpdate replaces the full user set and hot-swaps the kernel.
 // Called from WS sync.users and REST polling.
 func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, newHash string) {
-	if s.lastConfig.HasGroupRoutes() && !s.kernel.IsRunning() && len(users) > 0 {
-		prev, hash := s.prepareUserState(users, newHash)
-		if !s.startKernel(ctx, s.lastConfig, users) {
-			s.restoreUserState(prev, hash)
+	prevUsers, prevHash := s.prepareUserState(users, newHash)
+	if !s.kernel.IsRunning() {
+		// Start with the incoming snapshot. If config is still pending,
+		// applyChanges will start the kernel when it arrives.
+		if s.lastConfig != nil && len(users) > 0 && !s.startKernel(ctx, s.lastConfig, users) {
+			s.restoreUserState(prevUsers, prevHash)
 		}
 		return
 	}
-	if !s.ensureRunning(ctx) {
-		return
-	}
-
-	prevUsers, prevHash := s.prepareUserState(users, newHash)
 	if s.lastConfig.GroupRoutesChanged(prevUsers, users) {
 		s.applyChanges(ctx, true, false)
 		return
@@ -862,12 +849,8 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			return
 		}
 		merged := mergeUsers(s.lastUsers, deltaUsers)
-		if s.lastConfig.GroupRoutesChanged(s.lastUsers, merged) || (s.lastConfig.HasGroupRoutes() && !s.kernel.IsRunning()) {
+		if !s.kernel.IsRunning() || s.lastConfig.GroupRoutesChanged(s.lastUsers, merged) {
 			s.applyUserUpdate(ctx, merged, "")
-			return
-		}
-
-		if !s.ensureRunning(ctx) {
 			return
 		}
 
@@ -900,12 +883,8 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			return
 		}
 		filtered := subtractUsers(s.lastUsers, deltaUsers)
-		if s.lastConfig.GroupRoutesChanged(s.lastUsers, filtered) {
+		if !s.kernel.IsRunning() || s.lastConfig.GroupRoutesChanged(s.lastUsers, filtered) {
 			s.applyUserUpdate(ctx, filtered, "")
-			return
-		}
-
-		if !s.kernel.IsRunning() {
 			return
 		}
 
