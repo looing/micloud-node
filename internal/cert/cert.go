@@ -371,6 +371,12 @@ func (m *Manager) startSelfSigned() error {
 
 // startContent stores panel-supplied PEM strings in memory for inline use.
 func (m *Manager) startContent() error {
+	// The REALITY website loads its own pair in realitysite.Start. When the
+	// origin is disabled, neither keep its old key nor reload a persisted pair.
+	if m.cfg.CertContent == "" && m.cfg.KeyContent == "" && m.cfg.SiteCertContent != "" && m.cfg.SiteKeyContent != "" {
+		m.mat.Store(nil)
+		return nil
+	}
 	if m.cfg.CertContent == "" || m.cfg.KeyContent == "" {
 		// No fresh content from panel — try previously persisted material.
 		if m.loadPersistedPEM() {

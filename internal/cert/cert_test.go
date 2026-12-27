@@ -18,6 +18,24 @@ import (
 	"github.com/looing/micloud-node/internal/config"
 )
 
+func TestPanelSiteOnlyClearsOrigin(t *testing.T) {
+	web, webKey := generateSelfSignedPair(t, "web.example.com")
+	dl, dlKey := generateSelfSignedPair(t, "dl.example.com")
+	site := config.CertConfig{CertMode: "content", CertDir: t.TempDir(), SiteCertContent: string(web), SiteKeyContent: string(webKey)}
+	m := NewManager(site)
+	if err := m.Start(t.Context()); err != nil || m.HasCert() {
+		t.Fatalf("site-only origin material: %v", err)
+	}
+	dual := site
+	dual.CertContent, dual.KeyContent = string(dl), string(dlKey)
+	for _, next := range []config.CertConfig{dual, site, dual} {
+		changed, err := m.Reconfigure(t.Context(), next)
+		if err != nil || !changed || m.HasCert() != (next.CertContent != "") {
+			t.Fatalf("origin transition: %v, changed=%t", err, changed)
+		}
+	}
+}
+
 // generateSelfSignedPair returns a fresh self-signed certificate and matching
 // private key in PEM form, suitable for storing as a libdns/certmagic site
 // resource in tests.

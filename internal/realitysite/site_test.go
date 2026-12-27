@@ -15,9 +15,53 @@ import (
 	"testing"
 	"time"
 
+	"github.com/looing/micloud-node/internal/config"
 	"github.com/looing/micloud-node/internal/kernel"
 	"github.com/looing/micloud-node/internal/model"
 )
+
+func TestStandalonePanelWebsite(t *testing.T) {
+	mock := httptest.NewTLSServer(http.NotFoundHandler())
+	defer mock.Close()
+	pair := mock.TLS.Certificates[0]
+	key, err := x509.MarshalPKCS8PrivateKey(pair.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(mock.Certificate())
+	for _, proto := range []string{"vless", "trojan"} {
+		t.Run(proto, func(t *testing.T) {
+			n := &model.NodeSpec{Protocol: proto, TLS: 2, ServerPort: 443, TLSSettings: map[string]any{"server_name": "example.com", "site": map[string]any{"certificate": "panel", "title": "Site only"}},
+				CertConfig: &config.CertConfig{CertMode: "content", SiteCertContent: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pair.Certificate[0]})), SiteKeyContent: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))}}
+			site, inner, err := Start(t.Context(), n, "", kernel.TLSCert{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer site.Close()
+			endpoint := inner.TLSSettings["dest"].(string)
+			if !strings.HasPrefix(endpoint, "127.0.0.1:") {
+				t.Fatal(endpoint)
+			}
+			tr := &http.Transport{TLSClientConfig: &tls.Config{ServerName: "example.com", RootCAs: roots}}
+			defer tr.CloseIdleConnections()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+endpoint+"/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = "example.com"
+			resp, err := (&http.Client{Transport: tr, Timeout: 4 * time.Second}).Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "Site only") {
+				t.Fatal("unexpected site response", err, resp.StatusCode)
+			}
+		})
+	}
+}
 
 func TestLocalSite(t *testing.T) {
 	n := &model.NodeSpec{Protocol: "vless", TLS: 2, ServerPort: 443, TLSSettings: map[string]any{"server_name": "example.com", "dest": "external.example.com:443"}}
