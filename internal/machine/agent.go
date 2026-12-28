@@ -21,6 +21,7 @@ import (
 )
 
 type Sample struct {
+	Diagnostics   *diagnostics   `json:"diagnostics,omitempty"`
 	Runtime       *runtimeReport `json:"runtime,omitempty"`
 	ProbeSummary  string         `json:"probeSummary,omitempty"`
 	CPU           float64        `json:"cpu"`
@@ -46,6 +47,7 @@ type Sample struct {
 }
 
 type sampler struct {
+	diag     diagnosticSampler
 	probes   probeState
 	s        Sample
 	previous time.Time
@@ -64,10 +66,11 @@ func newSampler(version string) *sampler {
 	if info, e := cpu.Info(); e == nil && len(info) > 0 {
 		s.CpuModel = info[0].ModelName
 	}
-	return &sampler{s: s}
+	return &sampler{s: s, diag: newDiagnosticSampler()}
 }
 func (m *sampler) collect(now time.Time) (Sample, error) {
 	s := m.s
+	s.Diagnostics = m.diag.collect(now)
 	s.ProbeSummary = m.probes.summary()
 	v, err := mem.VirtualMemory()
 	if err != nil {
@@ -84,6 +87,7 @@ func (m *sampler) collect(now time.Time) (Sample, error) {
 	}
 	if l, e := load.Avg(); e == nil {
 		s.LoadOne = l.Load1
+		s.Diagnostics.LoadFive, s.Diagnostics.LoadFifteen = &l.Load5, &l.Load15
 	}
 	if u, e := host.Uptime(); e == nil {
 		s.Uptime = int64(u)
@@ -98,12 +102,19 @@ func (m *sampler) collect(now time.Time) (Sample, error) {
 	if counters, e := net.IOCounters(true); e == nil {
 		s.NetIn = 0
 		s.NetOut = 0
+		var rxDrops, txDrops uint64
 		for _, c := range counters {
 			if c.Name == "lo" || strings.HasPrefix(c.Name, "veth") || strings.HasPrefix(c.Name, "docker") || strings.HasPrefix(c.Name, "br-") || strings.HasPrefix(c.Name, "tun") || strings.HasPrefix(c.Name, "tap") {
 				continue
 			}
 			s.NetIn += int64(c.BytesRecv)
 			s.NetOut += int64(c.BytesSent)
+			rxDrops += c.Dropin
+			txDrops += c.Dropout
+		}
+		if runtime.GOOS == "linux" {
+			s.Diagnostics.RxDropsPerSec = m.diag.rxDrops.sample(now, rxDrops)
+			s.Diagnostics.TxDropsPerSec = m.diag.txDrops.sample(now, txDrops)
 		}
 		s.NetInSpeed = 0
 		s.NetOutSpeed = 0
@@ -218,6 +229,7 @@ func (o *Orchestrator) stream(ctx context.Context, target, token string, m *samp
 			return err
 		}
 		s.Runtime = o.listenerReport()
+		s.Diagnostics.listeners(s.Runtime)
 		c.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		frame := struct {
 			Sample
