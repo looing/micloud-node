@@ -2,8 +2,8 @@ package machine
 
 import (
 	"context"
-	"github.com/looing/micloud-node/internal/config"
 	"github.com/gorilla/websocket"
+	"github.com/looing/micloud-node/internal/config"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -53,6 +53,9 @@ func TestEmptyMachineStreams(t *testing.T) {
 	go func() { done <- o.Run(ctx) }()
 	select {
 	case s := <-got:
+		if s.RemoteOps == nil || *s.RemoteOps {
+			t.Fatal("plaintext stream must be monitor-only")
+		}
 		if s.AgentVersion != "test" || s.MemTotal <= 0 || s.CpuCores <= 0 {
 			t.Fatal(s)
 		}

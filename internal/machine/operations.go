@@ -44,6 +44,8 @@ func (o *Orchestrator) executeJob(parent context.Context, action, token string) 
 	defer cancel()
 	var cmd *exec.Cmd
 	switch action {
+	case "thp_check", "thp_optimize", "thp_restore":
+		return o.thp.Execute(ctx, action)
 	case "status":
 		o.mu.Lock()
 		var running, stopped []int

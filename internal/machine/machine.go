@@ -17,6 +17,7 @@ import (
 	"github.com/looing/micloud-node/internal/panel"
 	"github.com/looing/micloud-node/internal/relay"
 	"github.com/looing/micloud-node/internal/service"
+	"github.com/looing/micloud-node/internal/thp"
 )
 
 // nodeHandle tracks a running node service.
@@ -35,6 +36,7 @@ type nodeHandle struct {
 //   - streams machine telemetry even when no proxy nodes are attached
 type Orchestrator struct {
 	Version string
+	thp     thp.Manager
 	cfg     *config.Config
 	client  *panel.Client // machine-level client (no node_id)
 

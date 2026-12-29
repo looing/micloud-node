@@ -7,6 +7,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/looing/micloud-node/internal/nlog"
 	"github.com/looing/micloud-node/internal/service"
+	"github.com/looing/micloud-node/internal/thp"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/host"
@@ -21,6 +22,8 @@ import (
 )
 
 type Sample struct {
+	RemoteOps     *bool          `json:"remoteOps,omitempty"`
+	THP           *thp.Status    `json:"thp,omitempty"`
 	Diagnostics   *diagnostics   `json:"diagnostics,omitempty"`
 	Runtime       *runtimeReport `json:"runtime,omitempty"`
 	ProbeSummary  string         `json:"probeSummary,omitempty"`
@@ -153,6 +156,7 @@ func (o *Orchestrator) agent(ctx context.Context) {
 	}
 	m := newSampler(o.Version)
 	go m.probes.run(ctx)
+	go o.thp.Run(ctx)
 	delays := []time.Duration{5, 10, 30, 60, 300}
 	attempt := 0
 	for ctx.Err() == nil {
@@ -227,6 +231,11 @@ func (o *Orchestrator) stream(ctx context.Context, target, token string, m *samp
 		s, err := m.collect(time.Now())
 		if err != nil {
 			return err
+		}
+		s.THP = o.thp.Latest()
+		if !strings.HasPrefix(target, "wss://") {
+			// The receive loop rejects all management actions on plaintext streams.
+			s.RemoteOps = new(false)
 		}
 		s.Runtime = o.listenerReport()
 		s.Diagnostics.listeners(s.Runtime)
